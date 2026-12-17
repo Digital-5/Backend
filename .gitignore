@@ -6,6 +6,10 @@ target/
 
 *.pem
 *.p12
+*.key
+*.pfx
+*.jks
+*.keystore
 
 ### STS ###
 .apt_generated
@@ -35,5 +39,13 @@ build/
 ### VS Code ###
 .vscode/
 
-###secrets###
+### Local configuration and secrets ###
+.env
+.env.*
+*.env
+*.env.*
+secrets/
 secrets.env.properties
+application-local.*
+compose.override.yml
+compose.override.yaml
