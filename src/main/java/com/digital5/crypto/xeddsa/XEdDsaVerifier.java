@@ -1,15 +1,20 @@
 package com.digital5.crypto.xeddsa;
 
 import com.digital5.crypto.exception.SignatureVerificationException;
-import com.digital5.crypto.math.*;
-import com.digital5.crypto.math.ed25519.Ed25519LittleEndianEncoding;
-
-import com.digital5.crypto.math.ed25519.Ed25519ScalarOps;
 import org.springframework.stereotype.Component;
 
 import java.math.BigInteger;
+import java.security.InvalidKeyException;
+import java.security.KeyFactory;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.SignatureException;
+import java.security.spec.EdECPoint;
+import java.security.spec.EdECPublicKeySpec;
+import java.security.spec.InvalidKeySpecException;
+import java.security.spec.NamedParameterSpec;
 import java.util.Arrays;
 
 /**
@@ -20,7 +25,9 @@ import java.util.Arrays;
  * <p>
  * XEdDSA verify is equivalent to standard Ed25519 verify (RFC 8032 §5.1.7)
  * with the public key derived from the X25519 Montgomery u-coordinate via
- * the birational map: y = (u - 1) / (u + 1) mod p.
+ * the birational map: y = (u - 1) / (u + 1) mod p. The actual Ed25519
+ * verification is delegated to the JDK's built-in Ed25519 implementation
+ * ({@link KeyFactory}/{@link Signature}, available since Java 15).
  */
 @Component
 public class XEdDsaVerifier {
@@ -35,29 +42,28 @@ public class XEdDsaVerifier {
     private static final int KEY_LENGTH = 32;
     private static final int SIGNATURE_LENGTH = 64;
 
-    /** Ed25519 curve parameters – initialized once, thread-safe (all fields are final). */
-    private static final Field ED25519_FIELD = new Field(
-            256,
-            Utils.hexToBytes("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
-            new Ed25519LittleEndianEncoding());
+    /**
+     * Small-order / degenerate X25519 u-coordinates (canonical values with u &lt; p),
+     * 32-byte little-endian. From libsodium's X25519 small-order blocklist
+     * (x25519_ref10.c has_small_order); its non-canonical entries (u &gt;= p) are
+     * already covered by the {@code u >= p} rejection.
+     */
+    private static final byte[][] SMALL_ORDER_BLOCKLIST = {
+            hexToBytes("0000000000000000000000000000000000000000000000000000000000000000"), // u = 0 (order 4)
+            hexToBytes("0100000000000000000000000000000000000000000000000000000000000000"), // u = 1 (order 1)
+            hexToBytes("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"), // order 8
+            hexToBytes("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"), // order 8
+            hexToBytes("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"), // u = p - 1 (order 2)
+    };
 
-    private static final Curve ED25519_CURVE = new Curve(
-            ED25519_FIELD,
-            Utils.hexToBytes("a3785913ca4deb75abd841414d0a700098e879777940c78c73fe6f2bee6c0352"), // d
-            ED25519_FIELD.fromByteArray(Utils.hexToBytes("b0a00e4a271beec478e42fad0618432fa7d7fb3d99004d2b0bdfc14f8024832b"))); // I = sqrt(-1)
-
-    /** Base point B with precomputed tables for scalar multiplication. */
-    private static final GroupElement BASE_POINT = ED25519_CURVE.createPoint(
-            Utils.hexToBytes("5866666666666666666666666666666666666666666666666666666666666666"),
-            true);
-
-    private static final ScalarOps SCALAR_OPS = new Ed25519ScalarOps();
-
-    // Instance references (use static finals above)
-    private static final Curve curve = ED25519_CURVE;
-    private static final GroupElement basePoint = BASE_POINT;
-    private static final ScalarOps scalarOps = SCALAR_OPS;
-
+    private static byte[] hexToBytes(String hex) {
+        byte[] data = new byte[hex.length() / 2];
+        for (int i = 0; i < hex.length(); i += 2) {
+            data[i / 2] = (byte) ((Character.digit(hex.charAt(i), 16) << 4)
+                    + Character.digit(hex.charAt(i + 1), 16));
+        }
+        return data;
+    }
 
     /**
      * Verifies an XEdDSA signature against an X25519 public key.
@@ -65,7 +71,7 @@ public class XEdDsaVerifier {
      * Implements verification per the Signal XEdDSA specification:
      * <a href="https://signal.org/docs/specifications/xeddsa/xeddsa.pdf">XEdDSA</a>
      * <p>
-     * Verification equation: [s]B = R + [h]A, equivalently: [s]B - [h]A = R
+     * Verification equation: [s]B = R + [h]A, checked by the JDK Ed25519 provider.
      *
      * @param x25519PublicKey 32-byte X25519 public key (Montgomery u-coordinate, little-endian)
      * @param message         the signed message (arbitrary length)
@@ -82,6 +88,14 @@ public class XEdDsaVerifier {
             return false;
         }
 
+        // Reject small-order / degenerate X25519 points (allows trivial forgery;
+        // u = p - 1 also makes the Montgomery-to-Edwards conversion undefined)
+        for (byte[] blocked : SMALL_ORDER_BLOCKLIST) {
+            if (MessageDigest.isEqual(x25519PublicKey, blocked)) {
+                return false;
+            }
+        }
+
         // Reject scalar s >= q (prevents signature malleability)
         byte[] sBytes = Arrays.copyOfRange(signature, 32, 64);
         BigInteger scalar = littleEndianToBigInteger(sBytes);
@@ -91,48 +105,29 @@ public class XEdDsaVerifier {
 
         try {
             // Convert Montgomery u-coordinate to Edwards y-coordinate
-            byte[] edwardsPublicKey = convertMontgomeryToEdwards(x25519PublicKey);
+            byte[] edwardsKey = convertMontgomeryToEdwards(x25519PublicKey);
 
-            // Decode signature point R (first 32 bytes)
-            byte[] encodedR = Arrays.copyOfRange(signature, 0, 32);
+            // Sign bit is already 0, as XEdDSA mandates
+            BigInteger y = littleEndianToBigInteger(edwardsKey);
+            EdECPublicKeySpec spec = new EdECPublicKeySpec(
+                    NamedParameterSpec.ED25519, new EdECPoint(false, y));
+            PublicKey publicKey = KeyFactory.getInstance("Ed25519").generatePublic(spec);
 
-            // Decode points from their 32-byte Edwards encoding
-            GroupElement A = curve.createPoint(edwardsPublicKey, true); // precompute for doubleScalarMultiply
-
-            // Reject identity point as public key (allows trivial forgery)
-            if (A.equals(curve.getZero(GroupElement.Representation.P3))) {
-                return false;
-            }
-
-            // Reject small-order points: compute [8]A and check if it equals identity.
-            // All 8 small-order points on Ed25519 satisfy [8]P = identity.
-            if (hasSmallOrder(A)) {
-                return false;
-            }
-
-            // Compute challenge hash: h = SHA-512(R || A || M) mod q
-            byte[] hashInput = concatenate(encodedR, edwardsPublicKey, message);
-            MessageDigest sha512 = MessageDigest.getInstance("SHA-512");
-            byte[] hash64 = sha512.digest(hashInput);
-            byte[] hBytes = scalarOps.reduce(hash64);
-
-            // Verification: check [s]B - [h]A == R
-            // doubleScalarMultiplyVariableTime(A, a, b) computes a*A + b*B
-            // We negate A so that: h*(-A) + s*B = s*B - h*A
-            GroupElement negA = A.negate();
-            GroupElement Rcheck = basePoint.doubleScalarMultiplyVariableTime(negA, hBytes, sBytes);
-
-            // Constant-time comparison of computed R with signature R
-            return MessageDigest.isEqual(Rcheck.toByteArray(), encodedR);
+            // Signature instances are not thread-safe; create one per call
+            Signature verifier = Signature.getInstance("Ed25519");
+            verifier.initVerify(publicKey);
+            verifier.update(message);
+            return verifier.verify(signature);
 
         } catch (ArithmeticException e) {
             // Denominator zero in Montgomery-to-Edwards conversion (u = p-1)
             return false;
-        } catch (IllegalArgumentException e) {
-            // Invalid point encoding (not on curve) → signature invalid
+        } catch (IllegalArgumentException | InvalidKeySpecException | InvalidKeyException
+                 | SignatureException e) {
+            // Invalid point encoding / malformed signature → signature invalid, never a 500
             return false;
         } catch (NoSuchAlgorithmException e) {
-            throw new SignatureVerificationException("SHA-512 not available"+ e);
+            throw new SignatureVerificationException("Ed25519 not available" + e);
         }
     }
 
@@ -150,20 +145,6 @@ public class XEdDsaVerifier {
         if (message == null) {
             throw new SignatureVerificationException("Message must not be null");
         }
-    }
-
-    private static byte[] concatenate(byte[]... arrays) {
-        int totalLength = 0;
-        for (byte[] arr : arrays) {
-            totalLength += arr.length;
-        }
-        byte[] result = new byte[totalLength];
-        int offset = 0;
-        for (byte[] arr : arrays) {
-            System.arraycopy(arr, 0, result, offset, arr.length);
-            offset += arr.length;
-        }
-        return result;
     }
 
     /**
@@ -200,18 +181,6 @@ public class XEdDsaVerifier {
         encoded[31] &= 0x7F; // Ensure sign bit is cleared
 
         return encoded;
-    }
-
-    /**
-     * Checks if a point has small order by computing [8]P and testing if the result is the identity.
-     * The Ed25519 cofactor is 8, so all 8 small-order points satisfy [8]P = identity.
-     *
-     * @param point the Edwards point to check (must be in P3 representation)
-     * @return true if the point has small order (must be rejected)
-     */
-    private boolean hasSmallOrder(GroupElement point) {
-        GroupElement result = point.dbl().toP2().dbl().toP2().dbl().toP3(); // [8]P
-        return result.equals(curve.getZero(GroupElement.Representation.P3));
     }
 
     /**
