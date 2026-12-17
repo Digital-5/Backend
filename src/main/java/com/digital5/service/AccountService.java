@@ -2,6 +2,7 @@ package com.digital5.service;
 
 import com.digital5.data.AccountStatus;
 import com.digital5.data.models.OneTimeKeyModel;
+import com.digital5.data.models.ProtocolWire.KeyUpload;
 import com.digital5.entity.AccountEntity;
 import com.digital5.entity.OneTimesEntity;
 import com.digital5.exception.DigitalException;
@@ -10,6 +11,7 @@ import com.digital5.logger.Logger;
 import com.digital5.data.models.RegisterModel;
 import com.digital5.repository.AccountRepository;
 import org.jspecify.annotations.NonNull;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import com.digital5.repository.OneTimeKeyRepository;
@@ -26,8 +28,9 @@ public class AccountService {
     private OneTimeKeyRepository oneTimeKeyRepository;
     private PublicKeyService publicKeyService;
     private JWTService jwtService;
+    private ProtocolKeyService protocolKeyService;
 
-    @Transactional
+    @Transactional(rollbackFor = DigitalException.class)
     public String registerNewUser(@NonNull RegisterModel registerModel) throws DigitalException {
 
         if (!registerModel.getUsername().toLowerCase().matches("^[a-z0-9]{4,30}$")) {
@@ -43,13 +46,23 @@ public class AccountService {
                 System.currentTimeMillis()
             );
 
-            //save user and his public keys in the db
-            publicKeyService.registerPublicKeys(registerModel, String.valueOf(uuid));
+            if (registerModel.getSignedPreKey() != null || registerModel.getKemPreKey() != null
+                    || registerModel.getOneTimePreKeys() != null || registerModel.getOneTimeKemPreKeys() != null) {
+                protocolKeyService.register(uuid.toString(), new KeyUpload(registerModel.getIdentityKey(),
+                        registerModel.getSignedPreKey(), registerModel.getKemPreKey(),
+                        registerModel.getOneTimePreKeys(), registerModel.getOneTimeKemPreKeys()));
+            } else {
+                publicKeyService.registerPublicKeys(registerModel, uuid.toString());
+            }
             accountRepository.save(user);
+            accountRepository.flush();
             return uuid.toString();
         }
         catch (DigitalException e) {
             throw e;
+        }
+        catch (DataIntegrityViolationException e) {
+            throw new DigitalException(HttpStatus.CONFLICT, "Username or identity key already registered.");
         }
         catch (Exception e) { //catches db exceptions
             Logger.logError(e);

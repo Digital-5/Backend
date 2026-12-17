@@ -2,7 +2,6 @@ package com.digital5.entity;
 
 
 import jakarta.persistence.*;
-import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -10,7 +9,7 @@ import lombok.Setter;
 @Entity(name="account")
 @Table(name="account")
 @Getter @Setter
-@AllArgsConstructor @NoArgsConstructor
+@NoArgsConstructor
 public class AccountEntity {
 
     @Id
@@ -22,4 +21,26 @@ public class AccountEntity {
     short status;
     @Column(name = "created_at", nullable = false)
     long createdAt;
+
+    @Column(nullable = false, columnDefinition = "bigint default 0")
+    private long bundleWindow;
+    @Column(nullable = false, columnDefinition = "integer default 0")
+    private int requestedBundles;
+    @Column(nullable = false, columnDefinition = "integer default 0")
+    private int issuedBundles;
+
+    public AccountEntity(String uuid, String username, short status, long createdAt) {
+        this.uuid = uuid;
+        this.username = username;
+        this.status = status;
+        this.createdAt = createdAt;
+    }
+
+    public void resetBundleWindow(long window) {
+        if (bundleWindow != window) {
+            bundleWindow = window;
+            requestedBundles = 0;
+            issuedBundles = 0;
+        }
+    }
 }
