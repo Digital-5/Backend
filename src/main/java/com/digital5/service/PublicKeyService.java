@@ -1,6 +1,8 @@
 package com.digital5.service;
 
+import com.digital5.crypto.exception.SignatureVerificationException;
 import com.digital5.crypto.xeddsa.XEdDsaVerifier;
+import com.digital5.data.models.OneTimeKeyModel;
 import com.digital5.data.models.RegisterModel;
 import com.digital5.entity.PublicKeysEntity;
 import com.digital5.exception.DigitalException;
@@ -22,8 +24,7 @@ import java.util.regex.Pattern;
 public class PublicKeyService {
 
     private static final Pattern HEX_PATTERN = Pattern.compile("[0-9a-fA-F]+");
-    private static final int IDENTITY_KEY_BYTES = 32;
-    private static final int PREKEY_BYTES = 32;
+    private static final int X25519_KEY_BYTES = 32;
     private static final int KEM_KEY_BYTES = 1568;
     private static final int SIGNATURE_BYTES = 64;
 
@@ -47,11 +48,25 @@ public class PublicKeyService {
     }
 
     private void validateKeyFormats(RegisterModel model) throws DigitalException {
-        validateHexField(model.getIdentityKey(), "identityKey", IDENTITY_KEY_BYTES);
-        validateHexField(model.getPreKey(), "preKey", PREKEY_BYTES);
+        validateHexField(model.getIdentityKey(), "identityKey", X25519_KEY_BYTES);
+        validateHexField(model.getPreKey(), "preKey", X25519_KEY_BYTES);
         validateHexField(model.getPreKeySignature(), "preKeySignature", SIGNATURE_BYTES);
         validateHexField(model.getKemKey(), "kemKey", KEM_KEY_BYTES);
         validateHexField(model.getKeyKemSignature(), "keyKemSignature", SIGNATURE_BYTES);
+    }
+
+    void validateOneTimeKeys(String uuid, OneTimeKeyModel model) throws DigitalException {
+        if (model == null) {
+            throw new DigitalException(HttpStatus.BAD_REQUEST, "One-time keys are required.");
+        }
+        validateHexField(model.getOneTimeCurveKey(), "oneTimeCurveKey", X25519_KEY_BYTES);
+        validateHexField(model.getOneTimeKemKey(), "oneTimeKemKey", KEM_KEY_BYTES);
+        validateHexField(model.getOneTimeKemSignature(), "oneTimeKemSignature", SIGNATURE_BYTES);
+
+        byte[] kemKey = hexToBytes(model.getOneTimeKemKey());
+        if (!verifyWithStoredIdentity(uuid, kemKey, model.getOneTimeKemSignature())) {
+            throw new DigitalException(HttpStatus.BAD_REQUEST, "Invalid signature for one time key.");
+        }
     }
 
     private void validateHexField(String value, String fieldName, int expectedBytes) throws DigitalException {
@@ -97,7 +112,11 @@ public class PublicKeyService {
      * @return true if the signature is valid
      */
     public boolean verifySignature(String uuid, String data, String signature) {
-        if (uuid == null || data == null || signature == null) {
+        return data != null && verifyWithStoredIdentity(uuid, data.getBytes(StandardCharsets.UTF_8), signature);
+    }
+
+    private boolean verifyWithStoredIdentity(String uuid, byte[] data, String signature) {
+        if (uuid == null || signature == null) {
             return false;
         }
 
@@ -110,11 +129,10 @@ public class PublicKeyService {
         byte[] signatureBytes = null;
         try {
             publicKeyBytes = hexToBytes(keys.getIdentityKey());
-            byte[] dataBytes = data.getBytes(StandardCharsets.UTF_8);
             signatureBytes = hexToBytes(signature);
 
-            return xEdDsaVerifier.verify(publicKeyBytes, dataBytes, signatureBytes);
-        } catch (Exception e) { //catches signature exceptions and hex conversion errors
+            return xEdDsaVerifier.verify(publicKeyBytes, data, signatureBytes);
+        } catch (SignatureVerificationException | IllegalArgumentException e) {
             return false;
         } finally {
             // Zeroize key material after use

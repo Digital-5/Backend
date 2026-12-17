@@ -65,26 +65,24 @@ public class AccountService {
     public AccountEntity getUserFromUUID(String uuid) {
         AccountEntity account =  accountRepository.findById(uuid).orElse(null);
         if (account == null) {
-            Logger.log(LogLevel.WARN, "User with UUID: " + uuid + " was requested, but not found.");
+            Logger.log(LogLevel.WARN, "Requested account not found.");
         }
         return account;
     }
 
     @Transactional
     public String addNewOneTimeKeys(AccountEntity account, OneTimeKeyModel oneTimeKeyModel) throws DigitalException {
-        if (publicKeyService.verifySignature(account.getUuid(), oneTimeKeyModel.getOneTimeKemKey(), oneTimeKeyModel.getOneTimeKemSignature())) {
-            UUID uuid = UUID.randomUUID();
-            OneTimesEntity oneTimes = new OneTimesEntity(
-                uuid.toString(),
+        publicKeyService.validateOneTimeKeys(account.getUuid(), oneTimeKeyModel);
+
+        String uuid = UUID.randomUUID().toString();
+        OneTimesEntity oneTimes = new OneTimesEntity(
+                uuid,
                 account.getUuid(),
                 oneTimeKeyModel.getOneTimeCurveKey(),
                 oneTimeKeyModel.getOneTimeKemKey(),
                 oneTimeKeyModel.getOneTimeKemSignature()
-            );
-            oneTimeKeyRepository.save(oneTimes);
-            return uuid.toString();
-        }else {
-            throw new DigitalException(HttpStatus.BAD_REQUEST, "Invalid signature for one time key.");
-        }
+        );
+        oneTimeKeyRepository.save(oneTimes);
+        return uuid;
     }
 }
