@@ -21,7 +21,7 @@ public class PublicKeysEntity {
     private String preKey;
     @Column(name="prekey_signature", nullable = false)
     private String preKeySignature;
-    @Column(name = "kemkey", nullable = false)
+    @Column(name = "kemkey", nullable = false, length = 3136)
     private String kemKey;
     @Column(name="kemkey_signature", nullable = false)
     private String kemKeySignature;
