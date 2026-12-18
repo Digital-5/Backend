@@ -8,7 +8,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.security.Security;
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -195,6 +197,56 @@ class XEdDsaVerifierTest {
         key[0] = 9;
         byte[] msg = "test".getBytes(StandardCharsets.UTF_8);
         byte[] sig = new byte[64];
+        assertFalse(verifier.verify(key, msg, sig));
+    }
+
+    // --- Malformed / adversarial input tests ---
+
+    @Test
+    void verify_smallOrderBlocklistedKeys_returnFalse() throws SignatureVerificationException {
+        // Canonical small-order / degenerate X25519 u-coordinates (u < p),
+        // from libsodium's X25519 small-order blocklist.
+        String[] blocklist = {
+                "0000000000000000000000000000000000000000000000000000000000000000", // u = 0
+                "0100000000000000000000000000000000000000000000000000000000000000", // u = 1
+                "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+                "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+                "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // u = p - 1
+        };
+        byte[] msg = "test".getBytes(StandardCharsets.UTF_8);
+        SecureRandom random = new SecureRandom();
+        for (String hex : blocklist) {
+            byte[] key = hexToBytes(hex);
+            byte[] sig = new byte[64];
+            random.nextBytes(sig);
+            sig[63] &= 0x0F; // ensure s < q so the blocklist check is what rejects
+            assertFalse(verifier.verify(key, msg, sig),
+                    "Blocklisted key must be rejected: " + hex);
+        }
+    }
+
+    @Test
+    void verify_keyWithoutValidEdwardsPoint_returnsFalse() throws SignatureVerificationException {
+        // Small u-coordinates: some convert to a y with no valid x on Ed25519.
+        // Whatever the point status, verify must return false and never throw.
+        byte[] msg = "test".getBytes(StandardCharsets.UTF_8);
+        byte[] sig = new byte[64]; // s = 0 < q
+        for (int u = 2; u <= 20; u++) {
+            byte[] key = new byte[32];
+            key[0] = (byte) u;
+            assertFalse(verifier.verify(key, msg, sig), "u = " + u);
+        }
+    }
+
+    @Test
+    void verify_signatureWithInvalidPointEncodingR_returnsFalse() throws SignatureVerificationException {
+        // R (first 32 bytes) is not a valid canonical Ed25519 point encoding.
+        byte[] key = new byte[32];
+        key[0] = 9;
+        byte[] msg = "test".getBytes(StandardCharsets.UTF_8);
+        byte[] sig = new byte[64];
+        Arrays.fill(sig, 0, 32, (byte) 0xFF);
+        // s stays 0 (< q)
         assertFalse(verifier.verify(key, msg, sig));
     }
 
