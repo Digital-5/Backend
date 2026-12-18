@@ -63,9 +63,16 @@ baseline a nonempty schema without migration history.
 
 ## Production
 
-Manually dispatch the [workflow](.github/workflows/maven.yml) on `main`.
-Only after CI passes does the self-hosted runner deploy using the `production`
-environment's `DB_USER` and `DB_PASSWORD` secrets and wait up to 180 seconds
-for readiness. Pushes and pull requests run CI only. Keep PostgreSQL private.
-Terminate HTTPS at a reverse proxy on the host, forwarding `/api/v1` unchanged
-to the loopback binding. Keep the readiness endpoint internal.
+Every push to `main`, including a merge, automatically deploys to production
+after [CI](.github/workflows/maven.yml) passes. To retry, manually dispatch the
+workflow on `main`; CI runs again. Pull requests, tags and other branches run CI only.
+
+**Before merging or pushing the upgrade from `create-drop`**, freeze writes,
+back up the database, verify a restore and [migrate the restored copy](#upgrade-an-existing-database).
+Confirm Compose will use that copy. The old app can drop tables on shutdown.
+
+The self-hosted runner uses the `production` environment's `DB_USER` and
+`DB_PASSWORD` secrets, builds the app before replacing it and waits up to
+180 seconds for readiness. Keep PostgreSQL private. Terminate HTTPS at a
+reverse proxy on the host, forwarding `/api/v1` unchanged to the loopback
+binding. Keep the readiness endpoint internal.
