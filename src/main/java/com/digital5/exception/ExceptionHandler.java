@@ -46,7 +46,7 @@ public class ExceptionHandler {
             return errorResponse.toResponseEntity();
 
         }else {
-            log.error("Fatal error occurred: {}", exception.getMessage(), exception);
+            log.error("Fatal error occurred: {}", exception.getClass().getName());
             ErrorResponse errorResponse = new ErrorResponse(HttpStatus.INTERNAL_SERVER_ERROR, "An unknown error occurred.");
             return errorResponse.toResponseEntity();
         }

@@ -1,0 +1,7 @@
+**
+!pom.xml
+!src/main/java/**/*.java
+!src/main/resources/application.properties
+!src/main/resources/db/migration/**/*.sql
+!src/test/java/**/*.java
+!src/test/resources/application.properties

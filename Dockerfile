@@ -1,17 +1,18 @@
-FROM maven:3.9.16-eclipse-temurin-21 as build
+FROM maven:3.9.16-eclipse-temurin-21 AS build
 
 WORKDIR /app
 
-COPY . .
+COPY pom.xml .
+COPY src/ src/
 
-RUN ["mvn", "-B", "package", "--file", "pom.xml"]
+RUN mvn --batch-mode --no-transfer-progress verify
 
-
-FROM eclipse-temurin:21-jre
+FROM eclipse-temurin:21-jre-noble
 
 WORKDIR /app
 
-# copy the jar from target
-COPY --from=build /app/target/Backend-0.0.1-SNAPSHOT.jar app.jar
+RUN curl --version
+COPY --from=build /app/target/*.jar app.jar
 
+USER 10001:10001
 CMD ["java", "-jar", "app.jar"]

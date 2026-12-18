@@ -22,7 +22,7 @@ public class OneTimesEntity {
     private String uuid;
     @Column(name="onetimecurve", nullable = false)
     private String oneTimeCurve;
-    @Column(name="onetimekem", nullable = false)
+    @Column(name="onetimekem", nullable = false, length = 3136)
     private String oneTimeKem;
     @Column(name="kem_signature", nullable = false)
     private String kemSignature;
