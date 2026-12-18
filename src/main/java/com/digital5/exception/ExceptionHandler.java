@@ -9,6 +9,7 @@ import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import com.digital5.data.ErrorResponse;
 import org.springframework.web.bind.annotation.ControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 //todo change to @Slf4j for simplicity
 @ControllerAdvice
@@ -27,6 +28,9 @@ public class ExceptionHandler {
         }else if (exception instanceof HttpRequestMethodNotSupportedException) {
             ErrorResponse errorResponse = new ErrorResponse(HttpStatus.METHOD_NOT_ALLOWED, "Invalid request. Stop trying to hack us!");
             return errorResponse.toResponseEntity();
+
+        }else if (exception instanceof MethodArgumentTypeMismatchException) {
+            return new ErrorResponse(HttpStatus.BAD_REQUEST, "Invalid path parameter.").toResponseEntity();
 
         }else if (exception instanceof HttpMessageNotReadableException) {
             ErrorResponse errorResponse = new ErrorResponse(HttpStatus.BAD_REQUEST, "Invalid request. Stop trying to hack us!");
