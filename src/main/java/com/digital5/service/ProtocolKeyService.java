@@ -16,6 +16,7 @@ import com.digital5.repository.ProtocolOneTimeKeyRepository;
 import jakarta.validation.Validator;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -46,6 +47,7 @@ public class ProtocolKeyService {
     private final XEdDsaVerifier verifier;
     private final Validator validator;
     private final TransferLock transferLock;
+    private final JdbcTemplate jdbc;
 
     public void register(String userId, KeyUpload upload) throws DigitalException {
         if (!validator.validate(upload).isEmpty()) {
@@ -134,7 +136,8 @@ public class ProtocolKeyService {
                 oneTimes.countByUserIdAndKind(userId, Kind.KEM));
     }
 
-    public Bundle bundle(String requesterId, String targetId, int deviceId) throws DigitalException {
+    public Bundle bundle(AccountEntity actor, String targetId, int deviceId) throws DigitalException {
+        String requesterId = actor.getUuid();
         if (deviceId != DEVICE_ID) {
             throw notFound();
         }
@@ -146,6 +149,7 @@ public class ProtocolKeyService {
         AccountEntity requester = requesterFirst ? first : second;
         AccountEntity target = requesterFirst ? second : first;
         transferLock.requireUnlocked(requesterId, targetId);
+        DeliveryGrantService.requireForAdmission(jdbc, actor, targetId);
         ProtocolDevice device = findDevice(targetId);
 
         long window = System.currentTimeMillis() / WINDOW_MS;

@@ -34,7 +34,7 @@ public class PhotoQueueService {
     }
 
     public record Status(long expiresAt, String state, String receipt) {}
-    private record Binding(String sender, String recipient, String hash, String proofHash, Status status,
+    private record Binding(String sender, String recipient, String hash, String proofHash,
                            long senderGeneration, long recipientGeneration) {}
     private record RecipientDevice(String identityKey, boolean enabled) {}
     private record Proof(String hash, int pendingBytes) {}
@@ -76,13 +76,12 @@ public class PhotoQueueService {
         ProtocolEncoding.requireRecipientIdentity(recipientIdentityKey, device.identityKey());
         long pending = storage.lockUsage();
         long now = storage.now(); // One as-of instant for expiry, admission and the new deadline.
-        pending -= storage.reclaimExpired(now);
         var existing = jdbc.query("""
-                SELECT sender_id, recipient_id, ciphertext_hash, receipt_hash, expires_at, state, receipt,
+                SELECT sender_id, recipient_id, ciphertext_hash, receipt_hash,
                        sender_generation, recipient_generation
                 FROM photo_transfer WHERE transfer_id = ?
                 """, (rs, n) -> new Binding(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
-                new Status(rs.getLong(5), rs.getString(6), rs.getString(7)), rs.getLong(8), rs.getLong(9)), transfer);
+                rs.getLong(5), rs.getLong(6)), transfer);
         if (!existing.isEmpty()) {
             Binding b = existing.getFirst();
             if (!b.sender.equals(sender) || !b.recipient.equals(recipient) || !b.hash.equals(digest)
@@ -90,9 +89,12 @@ public class PhotoQueueService {
                     || !b.proofHash.equals(receiptHash)) {
                 throw new DigitalException(HttpStatus.CONFLICT, "Transfer ID is already in use.");
             }
-            return b.status;
+            // An exact retry observes the existing transfer, not a new admission.
+            return status(actor, transfer);
         }
+        DeliveryGrantService.requireForAdmission(jdbc, actor, recipient);
         if (!device.enabled()) throw new DigitalException(HttpStatus.CONFLICT, "Recipient has not enabled photo transfers.");
+        pending -= storage.reclaimExpired(now);
         storage.checkAdmission(pending, sender, recipient, ciphertext.length);
         long deadline = now + TTL;
         jdbc.update("""

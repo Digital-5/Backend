@@ -24,6 +24,8 @@ public class AccountEntity {
 
     @Column(nullable = false, columnDefinition = "bigint default 0")
     private long bundleWindow;
+    @Column(nullable = false, updatable = false, columnDefinition = "bigint default 0")
+    private long identityGeneration;
     @Column(nullable = false, columnDefinition = "integer default 0")
     private int requestedBundles;
     @Column(nullable = false, columnDefinition = "integer default 0")

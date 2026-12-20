@@ -43,6 +43,8 @@ public final class ProtocolWire {
 
     public enum MessageType { INITIAL, RATCHET }
 
+    public record MessageCapabilities(boolean idempotentText, long retryWindowSeconds) {}
+
     public record SendEnvelope(@NotBlank @Size(max = 36) String recipientUserId,
                                @NotNull @Min(DEVICE_ID) @Max(DEVICE_ID) Integer recipientDeviceId,
                                @NotNull MessageType type,

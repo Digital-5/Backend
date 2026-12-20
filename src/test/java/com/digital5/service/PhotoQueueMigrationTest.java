@@ -9,6 +9,33 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class PhotoQueueMigrationTest {
     @Test
+    void upgradeToV8DoesNotInferGrantsFromExistingPhotoCapabilityOrDeliveryHistory() {
+        try (var db = new SingleConnectionDataSource(
+                "jdbc:h2:mem:delivery_upgrade;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE", true)) {
+            var jdbc = new JdbcTemplate(db);
+            Flyway.configure().dataSource(db).target("7").load().migrate();
+            String from = java.util.UUID.randomUUID().toString(), to = java.util.UUID.randomUUID().toString();
+            for (String user : new String[]{from, to}) {
+                jdbc.update("INSERT INTO account (uuid, username, status, created_at) VALUES (?, ?, 0, 1)", user, user);
+                jdbc.update("""
+                        INSERT INTO protocol_device (user_id, identity_key, signed_key_id, signed_key, signed_key_signature,
+                            kem_key_id, kem_key, kem_key_signature, photo_enabled)
+                        VALUES (?, 'identity', 1, 'signed', 'sig', 1, 'kem', 'sig', TRUE)
+                        """, user);
+            }
+            jdbc.update("INSERT INTO protocol_envelope (sender_user_id, recipient_user_id, type, content) VALUES (?, ?, 'RATCHET', 'fixture')",
+                    from, to);
+
+            Flyway.configure().dataSource(db).load().migrate();
+
+            assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM delivery_grant", Integer.class));
+            assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM protocol_device WHERE photo_enabled", Integer.class));
+            assertEquals("fixture", jdbc.queryForObject(
+                    "SELECT content FROM protocol_envelope WHERE sender_user_id = ? AND recipient_user_id = ?", String.class, from, to));
+        }
+    }
+
+    @Test
     void existingAndNewDevicesMustExplicitlyOptIn() {
         try (var db = new SingleConnectionDataSource(
                 "jdbc:h2:mem:photo_upgrade;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE", true)) {

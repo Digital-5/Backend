@@ -11,8 +11,10 @@ import com.digital5.repository.AccountRepository;
 import com.digital5.repository.ProtocolDeviceRepository;
 import com.digital5.repository.ProtocolEnvelopeRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.core.JacksonException;
@@ -40,29 +42,55 @@ public class ProtocolMessageService {
     private final AccountRepository accounts;
     private final ApplicationEventPublisher events;
     private final TransferLock transferLock;
+    private final JdbcTemplate jdbc;
+    private final TextReceipts receipts;
+
+    @Value("${text.queue.recipient-count:128}") private int recipientCount;
+    @Value("${text.queue.recipient-bytes:4194304}") private long recipientBytes;
 
     public static final String IDENTITY_CHANGED = "IDENTITY_CHANGED";
 
-    @Transactional
+    @Transactional(rollbackFor = DigitalException.class)
     public Envelope send(AccountEntity account, SendEnvelope envelope) throws DigitalException {
+        return send(account, envelope, null);
+    }
+
+    @Transactional(rollbackFor = DigitalException.class)
+    public Envelope send(AccountEntity account, SendEnvelope envelope, TextRetry retry) throws DigitalException {
         String senderId = account.getUuid();
         String recipientId = envelope.recipientUserId();
         // Holding both account locks makes the transfer check and the insert atomic with
         // respect to a transfer approval, which requires an empty queue under the same lock.
         lockAccounts(senderId, recipientId);
         transferLock.requireUnlocked(senderId, recipientId);
+        DeliveryGrantService.requireForAdmission(jdbc, account, recipientId);
         ProtocolDevice sender = devices.findById(senderId).orElseThrow(ProtocolMessageService::deviceNotFound);
         ProtocolDevice recipient = devices.findById(recipientId).orElseThrow(ProtocolMessageService::deviceNotFound);
         ProtocolEncoding.requireRecipientIdentity(envelope.recipientIdentityKey(), recipient.getIdentityKey());
+        // Keep grant/transfer and current identity checks above replay; only new mail needs queue capacity.
+        String digest = null;
+        if (retry != null) {
+            digest = receipts.bind(account, envelope, sender.getIdentityKey(), retry);
+            Envelope replay = receipts.replay(senderId, envelope, retry, digest);
+            if (replay != null) return replay;
+        }
         validateContent(envelope, sender.getIdentityKey());
+        // A receipt hit needs no space. On a miss the recipient lock serializes admission with other writers.
+        int bytes = envelope.content().length(); // Validated base64: one stored byte per character.
+        if (bytes > recipientBytes || !envelopes.hasRoom(recipientId, recipientCount, recipientBytes - bytes)) {
+            throw new DigitalException(HttpStatus.TOO_MANY_REQUESTS, "INBOX_FULL", "The recipient's inbox is full.");
+        }
         Envelope saved = envelopes.save(new ProtocolEnvelope(null, account.getUuid(), envelope.recipientUserId(),
                 envelope.type(), envelope.content())).toWire(account.getUsername());
+        if (retry != null) receipts.save(saved, retry, digest);
         events.publishEvent(new PushNotifications.MessageQueued(envelope.recipientUserId()));
         return saved;
     }
 
-    @Transactional(readOnly = true)
-    public List<Envelope> pending(String recipientId) {
+    @Transactional
+    public List<Envelope> pending(AccountEntity recipient) throws DigitalException {
+        String recipientId = recipient.getUuid();
+        DeliveryGrantService.lockCurrentInbox(jdbc, recipient);
         var pending = envelopes.findFirst50ByRecipientUserIdOrderById(recipientId);
         if (pending.isEmpty()) return List.of();
         var usernames = new HashMap<String, String>();
@@ -72,7 +100,9 @@ public class ProtocolMessageService {
     }
 
     @Transactional
-    public void acknowledge(String recipientId, long id) throws DigitalException {
+    public void acknowledge(AccountEntity recipient, long id) throws DigitalException {
+        String recipientId = recipient.getUuid();
+        DeliveryGrantService.lockCurrentInbox(jdbc, recipient);
         if (envelopes.acknowledge(id, recipientId) == 0) {
             throw new DigitalException(HttpStatus.NOT_FOUND, "Envelope not found.");
         }

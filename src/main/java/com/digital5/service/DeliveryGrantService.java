@@ -1,0 +1,178 @@
+package com.digital5.service;
+
+import com.digital5.entity.AccountEntity;
+import com.digital5.exception.DigitalException;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.UUID;
+
+@Service
+@RequiredArgsConstructor
+@Transactional(isolation = Isolation.READ_COMMITTED)
+public class DeliveryGrantService {
+    private static final int REQUESTS_PER_HOUR = 10;
+    private static final int MAX_INCOMING = 64;
+    private final JdbcTemplate jdbc;
+
+    public record Incoming(String senderId, String username) {}
+
+    public List<Incoming> incoming(AccountEntity recipient) throws DigitalException {
+        lockForGrant(recipient, recipient.getUuid());
+        return jdbc.query("""
+                SELECT r.sender_id, a.username FROM delivery_request r JOIN account a ON a.uuid = r.sender_id
+                WHERE r.recipient_id = ? AND NOT r.blocked ORDER BY a.username, r.sender_id
+                """, (rs, row) -> new Incoming(rs.getString(1), rs.getString(2)), recipient.getUuid());
+    }
+
+    public void request(AccountEntity sender, String recipient) throws DigitalException {
+        String from = sender.getUuid();
+        if (from.equals(recipient)) throw ProtocolEncoding.invalid("request recipient");
+        lockForGrant(sender, recipient);
+        // Charge even duplicate and suppressed POSTs; declining/revoking cannot reset a sender's budget.
+        long now = System.currentTimeMillis();
+        int charged = jdbc.update("""
+                UPDATE account SET request_count = CASE WHEN request_window_end <= ? THEN 1 ELSE request_count + 1 END,
+                    request_window_end = CASE WHEN request_window_end <= ? THEN ? ELSE request_window_end END
+                WHERE uuid = ? AND (request_window_end <= ? OR request_count < ?)
+                """, now, now, now + Duration.ofHours(1).toMillis(), from, now, REQUESTS_PER_HOUR);
+        if (charged == 0) throw limited();
+        if (!isProtected(jdbc, recipient) || hasGrant(jdbc, recipient, from) || jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM delivery_request WHERE recipient_id = ? AND sender_id = ?)
+                """, Boolean.class, recipient, from)) return;
+        if (jdbc.queryForObject("SELECT COUNT(*) FROM delivery_request WHERE recipient_id = ? AND NOT blocked",
+                Long.class, recipient) >= MAX_INCOMING) throw limited();
+        jdbc.update("INSERT INTO delivery_request (recipient_id, sender_id, blocked) VALUES (?, ?, FALSE)", recipient, from);
+    }
+
+    private static DigitalException limited() {
+        return new DigitalException(HttpStatus.TOO_MANY_REQUESTS, "Contact request limit reached. Try later.");
+    }
+
+    public void decline(AccountEntity recipient, String sender) throws DigitalException {
+        lockForGrant(recipient, sender);
+        jdbc.update("DELETE FROM delivery_request WHERE recipient_id = ? AND sender_id = ? AND NOT blocked", recipient.getUuid(), sender);
+    }
+
+    public void block(AccountEntity recipient, String sender) throws DigitalException {
+        String owner = recipient.getUuid();
+        lockForGrant(recipient, sender);
+        jdbc.update("DELETE FROM delivery_grant WHERE recipient_id = ? AND sender_id = ?", owner, sender);
+        if (jdbc.update("UPDATE delivery_request SET blocked = TRUE WHERE recipient_id = ? AND sender_id = ?", owner, sender) == 0) {
+            jdbc.update("INSERT INTO delivery_request (recipient_id, sender_id, blocked) VALUES (?, ?, TRUE)", owner, sender);
+        }
+    }
+
+    public boolean protectedInbox(AccountEntity recipient) throws DigitalException {
+        lockForGrant(recipient, recipient.getUuid());
+        return isProtected(jdbc, recipient.getUuid());
+    }
+
+    public void protect(AccountEntity recipient) throws DigitalException {
+        lockForGrant(recipient, recipient.getUuid());
+        jdbc.update("UPDATE account SET protected_inbox = TRUE WHERE uuid = ?", recipient.getUuid());
+    }
+
+    private static boolean isProtected(JdbcTemplate jdbc, String recipient) {
+        return jdbc.queryForObject("SELECT protected_inbox FROM account WHERE uuid = ?", Boolean.class, recipient);
+    }
+
+    public boolean allowed(AccountEntity recipient, String sender) throws DigitalException {
+        lockForGrant(recipient, sender);
+        return hasGrant(jdbc, recipient.getUuid(), sender);
+    }
+
+    public void grant(AccountEntity recipient, String sender) throws DigitalException {
+        lockForGrant(recipient, sender);
+        jdbc.update("DELETE FROM delivery_request WHERE recipient_id = ? AND sender_id = ?", recipient.getUuid(), sender);
+        if (!hasGrant(jdbc, recipient.getUuid(), sender)) {
+            jdbc.update("INSERT INTO delivery_grant (recipient_id, sender_id) VALUES (?, ?)", recipient.getUuid(), sender);
+        }
+    }
+
+    public void revoke(AccountEntity recipient, String sender) throws DigitalException {
+        lockForGrant(recipient, sender);
+        jdbc.update("DELETE FROM delivery_grant WHERE recipient_id = ? AND sender_id = ?", recipient.getUuid(), sender);
+    }
+
+    /** Call only inside successful transfer completion, under its account lock, never on ordinary prekey rotation. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void identityReplaced(String accountId) {
+        if (jdbc.update("UPDATE account SET identity_generation = identity_generation + 1 WHERE uuid = ?", accountId) != 1) {
+            throw new IllegalStateException("Replaced account missing");
+        }
+        jdbc.update("DELETE FROM delivery_grant WHERE recipient_id = ? OR sender_id = ?", accountId, accountId);
+        // Pending contact is identity-bound; retain account blocks and opt-in across either participant's move.
+        jdbc.update("DELETE FROM delivery_request WHERE (recipient_id = ? OR sender_id = ?) AND NOT blocked", accountId, accountId);
+    }
+
+    private void lockForGrant(AccountEntity recipient, String sender) throws DigitalException {
+        if (!canonicalUuid(recipient.getUuid()) || !canonicalUuid(sender)) throw ProtocolEncoding.invalid("UUID");
+        lockParticipants(jdbc, recipient, sender);
+    }
+
+    // Caller holds both stable account rows in UUID order through commit. Read the generation from
+    // SQL, never a JPA first-level cache that may contain the earlier authenticated snapshot.
+    static void requireForAdmission(JdbcTemplate jdbc, AccountEntity sender, String recipient) throws DigitalException {
+        long generation = jdbc.queryForObject("SELECT identity_generation FROM account WHERE uuid = ?", Long.class, sender.getUuid());
+        if (generation != sender.getIdentityGeneration()) {
+            throw new DigitalException(HttpStatus.FORBIDDEN, "Account identity has changed. Authenticate again.");
+        }
+        boolean blocked = jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM delivery_request WHERE recipient_id = ? AND sender_id = ? AND blocked)
+                """, Boolean.class, recipient, sender.getUuid());
+        if (blocked || (isProtected(jdbc, recipient) && !hasGrant(jdbc, recipient, sender.getUuid()))) {
+            throw new DigitalException(HttpStatus.FORBIDDEN, "Recipient has not granted delivery.");
+        }
+    }
+
+    // Fetch/ACK depend only on current identity, not a grant, transfer lock or messaging capability.
+    static void lockCurrentInbox(JdbcTemplate jdbc, AccountEntity actor) throws DigitalException {
+        var generations = jdbc.queryForList("SELECT identity_generation FROM account WHERE uuid = ? FOR UPDATE",
+                Long.class, actor.getUuid());
+        if (generations.isEmpty() || generations.getFirst() != actor.getIdentityGeneration()) {
+            throw new DigitalException(HttpStatus.FORBIDDEN, "Account identity has changed. Authenticate again.");
+        }
+    }
+
+    private static boolean hasGrant(JdbcTemplate jdbc, String recipient, String sender) {
+        return jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM delivery_grant WHERE recipient_id = ? AND sender_id = ?)",
+                Boolean.class, recipient, sender);
+    }
+
+    private static void lockParticipants(JdbcTemplate jdbc, AccountEntity actor, String peer) throws DigitalException {
+        // Lock stable account rows, not a possibly absent grant. Same UUID order as bundle and transfer checks.
+        String id = actor.getUuid();
+        int order = id.compareTo(peer);
+        if (order > 0) lockAccount(jdbc, peer);
+        long current = lockAccount(jdbc, id);
+        if (order < 0) lockAccount(jdbc, peer);
+        if (current != actor.getIdentityGeneration()) {
+            throw new DigitalException(HttpStatus.FORBIDDEN, "Account identity has changed. Authenticate again.");
+        }
+    }
+
+    private static long lockAccount(JdbcTemplate jdbc, String id) throws DigitalException {
+        return jdbc.queryForList("""
+                SELECT identity_generation FROM account WHERE uuid = ?
+                AND EXISTS (SELECT 1 FROM protocol_device WHERE user_id = account.uuid) FOR UPDATE
+                """, Long.class, id).stream().findFirst().orElseThrow(() ->
+                new DigitalException(HttpStatus.NOT_FOUND, "Messaging account not found."));
+    }
+
+    private static boolean canonicalUuid(String value) {
+        if (value == null || value.length() != 36) return false;
+        try {
+            return UUID.fromString(value).toString().equals(value);
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+}

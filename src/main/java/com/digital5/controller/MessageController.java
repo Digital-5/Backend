@@ -6,6 +6,8 @@ import com.digital5.data.models.ProtocolWire.SendEnvelope;
 import com.digital5.entity.AccountEntity;
 import com.digital5.exception.DigitalException;
 import com.digital5.service.ProtocolMessageService;
+import com.digital5.service.TextRetry;
+import com.digital5.data.models.ProtocolWire.MessageCapabilities;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.CacheControl;
@@ -23,23 +25,31 @@ public class MessageController {
 
     private final ProtocolMessageService messages;
 
+    @GetMapping("/capabilities")
+    public ResponseEntity<MessageCapabilities> capabilities() {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(new MessageCapabilities(true, TextRetry.WINDOW.toSeconds()));
+    }
+
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public Envelope sendEnvelope(@AuthenticationPrincipal AccountEntity account, @Valid @RequestBody SendEnvelope envelope)
+    public Envelope sendEnvelope(@AuthenticationPrincipal AccountEntity account, @Valid @RequestBody SendEnvelope envelope,
+                                 @RequestHeader(name = "Idempotency-Key", required = false) String key,
+                                 @RequestHeader(name = "X-Message-Created-At", required = false) String createdAt)
             throws DigitalException {
-        return messages.send(account, envelope);
+        return messages.send(account, envelope, TextRetry.parse(key, createdAt));
     }
 
     @GetMapping
-    public ResponseEntity<List<Envelope>> pending(@AuthenticationPrincipal AccountEntity account) {
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(messages.pending(account.getUuid()));
+    public ResponseEntity<List<Envelope>> pending(@AuthenticationPrincipal AccountEntity account) throws DigitalException {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(messages.pending(account));
     }
 
     @DeleteMapping("/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void acknowledge(@AuthenticationPrincipal AccountEntity account, @PathVariable long id)
             throws DigitalException {
-        messages.acknowledge(account.getUuid(), id);
+        messages.acknowledge(account, id);
     }
 
     @PostMapping("/send")

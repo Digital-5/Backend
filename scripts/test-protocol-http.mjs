@@ -132,6 +132,15 @@ await request('/keys', {method: 'PUT', user: bob, status: 204, body: {
 }});
 
 const initial = await pqxdhInitiate(alice.identity, selected, bytes('hello Bob'));
+// Opt in after both clients have already consumed bundles. Existing sessions confer no permission.
+for (const user of [alice, bob]) await request('/delivery-grants/settings', {method: 'PUT', user, body: {protectedInbox: true}});
+const permit = (recipient, sender, method = 'PUT') =>
+    request(`/delivery-grants/${sender.id}`, {method, user: recipient, status: 204});
+const expectDenied = (sender, recipient, message) => request('/messages', {method: 'POST', user: sender,
+    body: {recipientUserId: recipient.id, recipientDeviceId: deviceId, recipientIdentityKey: recipient.publicUpload.identityKey, type: messageType(message), content: serializeMessage(message)}, status: 403});
+await expectDenied(alice, bob, initial.initialMessage);
+assert.deepEqual(await pending(bob), []);
+await permit(bob, alice);
 const sentInitial = await send(alice, bob, initial.initialMessage);
 assert.deepEqual(await pending(alice), []);
 await ack(alice, sentInitial.id, 404);
@@ -152,6 +161,8 @@ assert.deepEqual(await pending(bob), []);
 
 const replied = await encrypt(deserializeSession(serializeSession(bobInitial.session)), bytes('hello Alice'));
 assert.equal(messageType(replied.message), 'RATCHET');
+await expectDenied(bob, alice, replied.message); // A grant does not authorize replies.
+await permit(alice, bob);
 await send(bob, alice, replied.message);
 const [receivedReply] = await pending(alice);
 const reply = await decrypt(deserializeSession(serializeSession(initial.session)), deserializeMessage(receivedReply.content));
@@ -160,6 +171,10 @@ await ack(alice, receivedReply.id);
 
 const followup = await encrypt(reply.session, bytes('ratchet established'));
 assert.equal(messageType(followup.message), 'RATCHET');
+await permit(bob, alice, 'DELETE');
+await expectDenied(alice, bob, followup.message);
+assert.deepEqual(await pending(bob), []);
+await permit(bob, alice); // The exact encrypted message can now be admitted; no skipped handshake.
 await request('/messages', {method: 'POST', user: alice, status: 400, body: {
     recipientUserId: bob.id, recipientDeviceId: deviceId, recipientIdentityKey: bob.publicUpload.identityKey, type: 'INITIAL', content: serializeMessage(followup.message),
 }});

@@ -40,6 +40,6 @@ public class ProtocolKeyController {
     @GetMapping("/{userId}/{deviceId}/bundle")
     public ResponseEntity<Bundle> bundle(@AuthenticationPrincipal AccountEntity account, @PathVariable String userId,
                                          @PathVariable int deviceId) throws DigitalException {
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(keys.bundle(account.getUuid(), userId, deviceId));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(keys.bundle(account, userId, deviceId));
     }
 }

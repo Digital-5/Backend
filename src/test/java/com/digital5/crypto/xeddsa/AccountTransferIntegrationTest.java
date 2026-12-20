@@ -2,6 +2,7 @@ package com.digital5.crypto.xeddsa;
 
 import com.digital5.exception.DigitalException;
 import com.digital5.service.PhotoQueueService;
+import com.digital5.service.PushNotifications;
 import com.digital5.repository.AccountRepository;
 import com.digital5.repository.AccountTransferRepository;
 import com.digital5.repository.KeysRepository;
@@ -20,6 +21,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -43,7 +45,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "server.address=127.0.0.1", "D5_FIREBASE_PROJECT_ID=", "text.queue.recipient-count=2", "text.queue.recipient-bytes=1024"
+})
 class AccountTransferIntegrationTest {
 
     private static final Base64.Encoder B64 = Base64.getEncoder();
@@ -64,6 +68,7 @@ class AccountTransferIntegrationTest {
 
     @Autowired private JdbcTemplate jdbc;
     @Autowired private PhotoQueueService photos;
+    @MockitoBean private PushNotifications push;
 
     private Phone alice;
     private Phone bob;
@@ -100,9 +105,87 @@ class AccountTransferIntegrationTest {
         }
     }
 
+    private Map<String, Object> envelope(Phone recipient, int storedBytes) {
+        var body = new java.util.HashMap<>(message(recipient.userId(), recipient.identityKey()));
+        String json = new String(Base64.getDecoder().decode((String) body.get("content")), StandardCharsets.UTF_8);
+        // Valid trailing JSON whitespace lets the fixture hit the encoded storage boundary exactly.
+        body.put("content", B64.encodeToString((json + " ".repeat(storedBytes / 4 * 3 - json.length()))
+                .getBytes(StandardCharsets.UTF_8)));
+        return body;
+    }
+
+    @Test
+    void fetchingDoesNotReleaseBytesButRecipientAckDoes() throws Exception {
+        var half = envelope(alice, 512);
+        var first = read(send(post("messages", bob, half), 201));
+        assertEquals(first, read(send(get("messages", alice), 200)).get(0));
+        assertCode("INBOX_FULL", send(post("messages", bob, envelope(alice, 516)), 429));
+        var second = read(send(post("messages", bob, half), 201)); // Exact fit, even after the refusal.
+        String path = "messages/" + first.get("id").asLong();
+        send(endpoint(path, bob).DELETE().build(), 404);
+        assertCode("INBOX_FULL", send(post("messages", bob, half), 429));
+        send(endpoint(path, alice).DELETE().build(), 204);
+        var replacement = read(send(post("messages", bob, half), 201));
+        var queue = read(send(get("messages", alice), 200));
+        assertEquals(2, queue.size());
+        assertEquals(second, queue.get(0));
+        assertEquals(replacement, queue.get(1));
+    }
+
+    @Test
+    void concurrentSendersCompeteForOneSlotWithoutEvictingEarlierMail() throws Exception {
+        var other = registerPhone();
+        var small = envelope(alice, 320); // Three would fit the byte limit.
+        var first = read(send(post("messages", bob, small), 201));
+        var a = client.sendAsync(post("messages", bob, small), HttpResponse.BodyHandlers.ofString());
+        var b = client.sendAsync(post("messages", other, small), HttpResponse.BodyHandlers.ofString());
+        var responses = List.of(a.get(), b.get());
+        assertEquals(List.of(201, 429), responses.stream().map(HttpResponse::statusCode).sorted().toList());
+        assertCode("INBOX_FULL", responses.stream().filter(r -> r.statusCode() == 429).findFirst().orElseThrow().body());
+        var queue = read(send(get("messages", alice), 200));
+        assertEquals(2, queue.size());
+        assertEquals(first, queue.get(0));
+        send(post("messages", other, envelope(bob, 1024)), 201); // Separate recipient budget.
+    }
+
+    @Test
+    void postAckReplayAtCapacityRequiresCurrentGrant() throws Exception {
+        send(endpoint("delivery-grants/settings", alice).header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString("{\"protectedInbox\":true}")).build(), 200);
+        String grant = "delivery-grants/" + bob.userId();
+        send(endpoint(grant, alice).PUT(HttpRequest.BodyPublishers.noBody()).build(), 204);
+
+        var retry = retryPost(bob, envelope(alice, 512));
+        var original = read(send(retry, 201));
+        send(endpoint("messages/" + original.path("id").asLong(), alice).DELETE().build(), 204);
+        var filler = read(send(post("messages", bob, envelope(alice, 1024)), 201));
+        assertCode("INBOX_FULL", send(retryPost(bob, envelope(alice, 512)), 429));
+        assertEquals(original, read(send(retry, 201)));
+        send(endpoint(grant, alice).DELETE().build(), 204);
+        send(retry, 403);
+        var pending = read(send(get("messages", alice), 200));
+        assertEquals(1, pending.size());
+        assertEquals(filler, pending.get(0));
+        org.mockito.Mockito.verify(push, org.mockito.Mockito.times(2))
+                .afterMessageQueued(new PushNotifications.MessageQueued(alice.userId()));
+    }
+
+    private HttpRequest retryPost(Phone from, Map<String, ?> body) {
+        return endpoint("messages", from).header("Content-Type", "application/json")
+                .header("Idempotency-Key", UUID.randomUUID().toString())
+                .header("X-Message-Created-At", Long.toString(System.currentTimeMillis()))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body))).build();
+    }
+
     @Test
     void movesAnAccountToANewPhone() throws Exception {
-        send(post("messages", bob, message(alice.userId(), alice.identityKey())), 201);
+        var empty = HttpRequest.BodyPublishers.noBody();
+        send(endpoint("delivery-grants/settings", alice).header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString("{\"protectedInbox\":true}")).build(), 200);
+        send(endpoint("delivery-grants/" + bob.userId(), alice).PUT(empty).build(), 204);
+        send(endpoint("delivery-grants/" + alice.userId(), bob).PUT(empty).build(), 204);
+        var retry = retryPost(bob, message(alice.userId(), alice.identityKey()));
+        send(retry, 201);
 
         // Old phone starts the transfer: the account is locked for everyone.
         JsonNode challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
@@ -143,12 +226,34 @@ class AccountTransferIntegrationTest {
         send(get("account/status", newPhone), 200);
         assertFalse(transfers.existsById(alice.userId()));
 
+        assertTrue(read(send(get("delivery-grants/settings", newPhone), 200)).get("protectedInbox").booleanValue());
+        assertFalse(read(send(get("delivery-grants/" + alice.userId(), bob), 200)).get("allowed").booleanValue());
+        send(get("keys/" + newPhone.userId() + "/1/bundle", bob), 403);
+        send(retry, 403); // The accepted and ACKed receipt does not outlive consent.
+        send(post("messages", bob, message(newPhone.userId(), newIdentityKey)), 403);
+        send(endpoint("delivery-grants/" + bob.userId(), newPhone).PUT(empty).build(), 204);
+
         // Bob still encrypts for the old key and is told to start a new session.
+        assertCode("IDENTITY_CHANGED", send(retry, 409)); // Nor does fresh consent revive the old pin.
         assertCode("IDENTITY_CHANGED", send(post("messages", bob, message(alice.userId(), alice.identityKey())), 409));
         JsonNode bundle = read(send(get("keys/" + alice.userId() + "/1/bundle", bob), 200));
         assertEquals(newIdentityKey, bundle.get("identityKey").asString());
         send(post("messages", bob, message(alice.userId(), newIdentityKey)), 201);
         send(post("messages", newPhone, message(bob.userId(), bob.identityKey())), 201);
+    }
+
+    @Test
+    void completionNeverPurgesUnexpectedMailAfterApproval() throws Exception {
+        JsonNode challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        Phone replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        send(post("account/transfer/approve", alice, approval(alice, challenge, replacement.identityKey(), alice.seed())), 204);
+        // Model a legacy writer that did not honor the lock. Even here completion must fail closed.
+        var content = message(alice.userId(), alice.identityKey()).get("content");
+        jdbc.update("INSERT INTO protocol_envelope (sender_user_id, recipient_user_id, type, content) VALUES (?, ?, 'RATCHET', ?)",
+                bob.userId(), alice.userId(), content);
+        assertCode("PENDING_MESSAGES", send(postAnonymous("account/transfer/complete", keyUpload(replacement.identity())), 409));
+        send(endpoint("account/transfer", alice).DELETE().build(), 204);
+        assertEquals(content, read(send(get("messages", alice), 200)).get(0).path("content").asString());
     }
 
     @Test

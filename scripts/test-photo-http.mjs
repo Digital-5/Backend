@@ -97,7 +97,10 @@ const ackEnvelope = (user, id) => request('DELETE', `/messages/${id}`, user, {st
 
 async function lifecycle(dir) {
     const [alice, bob, other] = await Promise.all([register(), register(), register()]);
-    for (const user of [alice, bob, other]) await request('PUT', '/photos/capability', user, {status: 204});
+    for (const user of [alice, bob, other]) {
+        // Android's expo/fetch sends a body-less PUT as one zero byte. Exercise it for the recipient.
+        await request('PUT', '/photos/capability', user, {body: user === bob ? Uint8Array.of(0) : undefined, status: 204});
+    }
     const id = codec.newPhotoId(), transfer = codec.newPhotoId();
     const path = `/photos/${transfer}`;
     const state = async () => (await request('GET', path + '/status', alice)).json();
@@ -105,9 +108,17 @@ async function lifecycle(dir) {
     const {proof, key, ciphertext, receiptHash} = codec.sealPhoto(jpeg.toString('base64'), id, transfer, alice.id, bob.id);
     assert(/^[0-9a-f]{64}$/.test(proof) && hexHash(Buffer.from(proof, 'hex')) === receiptHash, 'Wrong proof commitment');
     const bundle = await (await request('GET', `/keys/${bob.id}/1/bundle`, alice)).json();
-    const queued = await (await request('PUT', `${path}?recipient=${bob.id}`, alice, {
-        body: ciphertext, headers: {'Content-Type': binary, 'X-Receipt-Hash': receiptHash, 'X-Recipient-Identity-Key': bundle.identityKey},
-    })).json();
+    const grant = `/delivery-grants/${alice.id}`;
+    const upload = (transferPath, status) => request('PUT', `${transferPath}?recipient=${bob.id}`, alice, {
+        body: ciphertext, headers: {'Content-Type': binary, 'X-Receipt-Hash': receiptHash, 'X-Recipient-Identity-Key': bundle.identityKey}, status,
+    });
+    await request('PUT', '/delivery-grants/settings', bob, {json: {protectedInbox: true}});
+    assert.deepEqual(await (await request('GET', grant, bob)).json(), {allowed: false});
+    await request('PUT', grant, other, {status: 204}); // Not Bob's permission.
+    await upload(path, 403);
+    await request('GET', path + '/status', alice, {status: 404});
+    await request('PUT', grant, bob, {status: 204});
+    const queued = await (await upload(path, 200)).json();
     assert.equal(queued.state, 'QUEUED');
     assert(Number.isSafeInteger(queued.expiresAt) && queued.expiresAt > Date.now(), 'Missing future expiry in ms');
     assert(queued.receipt === null, 'Proof present before ACK');
@@ -119,6 +130,9 @@ async function lifecycle(dir) {
     await assertQueued();
     const descriptor = {v: 1, kind: 'photo', id, transfer, key, proof, expiresAt: queued.expiresAt};
     const {photoId, replayId, textId} = await enqueueConversation(alice, bob, descriptor, bundle);
+    await request('DELETE', grant, bob, {status: 204});
+    assert.deepEqual(await (await upload(path, 200)).json(), queued);
+    await upload(`/photos/${codec.newPhotoId()}`, 403);
     // No recipient reads until both envelopes and the retry have been posted.
     for (const user of [alice, other]) await request('GET', path, user, {status: 404});
     for (const user of [bob, other]) await request('GET', path + '/status', user, {status: 404});
