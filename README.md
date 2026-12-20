@@ -72,9 +72,27 @@ Only device `1` is supported. The JWT binds the sender and inbox to the caller.
 
 The legacy `POST /messages/send` and `POST /messages/get` still return HTTP 501.
 
+### Private photo transfers
+
+The normal inbox carries the encrypted **description** of a photo, not the image. Do not remove an `INITIAL` or `RATCHET` envelope because its associated photo expired. It can still establish or advance a recipient's session. The photo queue holds only client-encrypted bytes, with a separate transfer ID and receipt. All routes require the same bearer authentication as the inbox; do not log bodies or receipt proofs.
+
+| Request | Purpose |
+| --- | --- |
+| `PUT /photos/capability` | Advertise that this installation understands photo messages. |
+| `PUT /photos/{transferId}?recipient={userId}` | Upload `application/octet-stream` ciphertext with `X-Receipt-Hash` (lowercase hex SHA-256 of the 32 raw receipt-proof bytes). A successful response gives the transfer state and `expiresAt` in epoch milliseconds. |
+| `GET /photos/{transferId}` | Fetch the bytes as the intended recipient. Fetch does not acknowledge delivery. |
+| `PUT /photos/{transferId}/receipt` | Recipient submits `{"receipt":"<hex proof>"}` only after verifying and saving the picture. |
+| `GET /photos/{transferId}/status` | Sender checks `QUEUED`, `DELIVERED` or `EXPIRED` and verifies any delivery proof. |
+
+The maximum encrypted body is 2 MiB including encryption overhead. Pending ciphertext across the service is capped at **100 GiB** (107,374,182,400 bytes). Reject new work at capacity rather than evicting accepted transfers. The quota is not a filesystem size guarantee: provision separate headroom for indexes, database overhead, WAL and backups. Pictures expire **14 days from first acceptance**; repeating an upload is not a TTL extension. Acknowledgment or expiry releases the live payload, not copies in historical backups. Define backup retention separately and use HTTPS, including at the reverse proxy.
+
+Each account shares **10 GiB** (10,737,418,240 bytes) across all its pending incoming and outgoing pictures. A self-send counts once. Each transfer also counts only once toward the server-wide cap. The server measures actual encrypted bytes, not a size claimed by the client. `photo.queue.user-bytes` can lower the per-account ceiling but cannot raise it. The separate incoming mailbox and sender-to-recipient limits still apply. Exceeding an account or mailbox allowance returns HTTP 429; exhausting the shared server capacity returns 507. Neither evicts an existing picture. Download alone does not free capacity; verified receipt or expiry does. This is a server queue limit, not a cap on local chat history.
+
+A retry after expiry is a new transfer for the same logical chat message. It does not rewind a ratchet or reuse a photo key/nonce. A missing receipt means *delivery unconfirmed*, not proof that the recipient never saved the picture.
+
 ## Upgrade an existing database
 
-At startup, Flyway applies [V1 through V3](src/main/resources/db/migration) to an
+At startup, Flyway applies [the versioned migrations](src/main/resources/db/migration) to an
 empty database. V2 widens both KEM columns. V3 adds account bundle counters and
 creates the protocol tables. Hibernate then validates the schema. Flyway does not
 automatically baseline a nonempty schema without migration history.
@@ -97,22 +115,20 @@ shutdown. Never connect the old image to the restored database.
   and sequence positions.
 
 Start the new app on the managed or V1-baselined copy. Verify migration history
-through V3, row counts, readiness and a real client-signed `GET /account/status`
+through V6 (including the photo queue and its account-quota indexes), row counts, readiness and a real client-signed `GET /account/status`
 before routing traffic. For rollback, use a schema-compatible app and, if
 needed, restore the verified backup to a separate database.
 
 ## Production
 
-Every push to `main`, including a merge, automatically deploys to production
-after [CI](.github/workflows/maven.yml) passes. To retry, manually dispatch the
-workflow on `main`; CI runs again. Pull requests, tags and other branches run CI only.
+[CI](.github/workflows/maven.yml) verifies the backend against disposable PostgreSQL.
+It has no deployment step. Re-running CI does not roll out the app or migrate a production database.
 
 **Before merging, pushing or dispatching this upgrade on `main` with existing
 data**, [back up and migrate an isolated restore](#upgrade-an-existing-database).
 Confirm Compose will use the verified copy. Do not deploy against an unreconciled schema.
 
-The self-hosted runner uses the `production` environment's `DB_USER` and
-`DB_PASSWORD` secrets, builds the app before replacing it and waits up to
-180 seconds for readiness. Keep PostgreSQL private. Terminate HTTPS at a
+For a separately managed deployment, verify readiness before switching traffic.
+Keep PostgreSQL private. Terminate HTTPS at a
 reverse proxy on the host, forwarding `/api/v1` unchanged to the loopback
 binding. Keep the readiness endpoint internal.
