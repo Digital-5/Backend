@@ -77,11 +77,20 @@ class PhotoHttpTest {
     }
 
     @Test
-    void capabilityDoesNotAcceptPayloadsOrEnableAnotherAccount() throws Exception {
+    void capabilityIgnoresBodiesAndNeverEnablesAnotherAccount() throws Exception {
         String sender = account(), recipient = account();
-        send(request("/capability", sender).PUT(chunked(new byte[]{1})), 400);
+        // Exactly what Android's expo/fetch sends for a PUT without a body: one 0x00 byte.
+        send(request("/capability", sender).PUT(ofByteArray(new byte[]{0})), 204);
+        send(request("/capability", sender).PUT(chunked(new byte[]{1})), 204);
         send(request("/capability?recipient=" + recipient, sender).PUT(noBody()), 204);
         send(upload(sender, "/" + UUID.randomUUID(), recipient, ofByteArray(new byte[]{1})), 409);
+    }
+
+    @Test
+    void androidCapabilityRequestLetsOthersSendPhotos() throws Exception {
+        String sender = account(), recipient = account();
+        send(request("/capability", recipient).PUT(ofByteArray(new byte[]{0})), 204);
+        send(upload(sender, "/" + UUID.randomUUID(), recipient, ofByteArray(new byte[]{1})), 200);
     }
 
     @Test
