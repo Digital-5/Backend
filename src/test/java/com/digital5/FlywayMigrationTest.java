@@ -92,8 +92,8 @@ class FlywayMigrationTest {
     }
 
     @Test
-    void privateGroupsV5MigrationCreatesTablesAndCascadeDeletesMembers() {
-        try (var dataSource = database("private_groups_v5")) {
+    void privateGroupsV8MigrationCreatesTablesAndCascadeDeletesMembers() {
+        try (var dataSource = database("private_groups_v8")) {
             Flyway.configure().dataSource(dataSource).load().migrate();
             var jdbc = new JdbcTemplate(dataSource);
             byte[] pk = new byte[32];
