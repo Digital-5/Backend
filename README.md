@@ -8,7 +8,11 @@ and relay encrypted messages. Account approval is not implemented.
 With JDK 21, run `sh mvnw verify` (Windows: `.\mvnw.cmd verify`). Spring tests use
 in-memory H2 by default and disposable PostgreSQL 17 in CI. Migration tests use H2.
 To include the optional client interoperability test, put Node.js on `PATH` and
-set `SIGNAL_LIB_DIR` to a client library checkout containing `scripts/test-backend.mjs`.
+set `SIGNAL_LIB_DIR` to a built client library checkout containing `dist/index.js`.
+See [the staged photo client test](scripts/photo-http.md) for the additional photo codec.
+CI also enables the native restart/locking tests; to run those locally, set `D5_PHOTO_PG_BIN`
+to a PostgreSQL bin directory containing `initdb` and `pg_ctl` and run as a non-root user.
+Those tests start their own private clusters, never an existing service.
 
 For a fresh database, use Docker Compose v2 with `--wait` and set `DB_USER` and
 `DB_PASSWORD` in the environment. [Upgrade existing data](#upgrade-an-existing-database) first.
@@ -33,12 +37,12 @@ All paths below use the `/api/v1` prefix. Send JSON request bodies and use
 - `GET /account/status` returns the caller's numeric status (initially `0`, unverified).
 - `POST /account/add_onetimes` stores legacy one-time keys and returns the record UUID.
 
-For all account and relay calls except registration, send
+For authenticated account and relay calls, send
 `Authorization: Bearer <token>`. Sign the ASCII
 `base64url(header).base64url(payload)` with the account's XEdDSA identity and
 append `.` plus the hex signature. Use `alg=XEdDSA`, `typ=JWT`, `sub` (account
 UUID), `iat` and `exp` (epoch seconds). Relative to server time, `iat` may be
-at most 60 seconds ahead and `exp` must be within the next 24 hours.
+at most 60 seconds ahead and `exp` must be within the next 15 minutes.
 
 For legacy registration and `/account/add_onetimes`, send keys and signatures
 as hex: 64 characters for `identityKey`, `preKey` and
@@ -66,15 +70,41 @@ Only device `1` is supported. The JWT binds the sender and inbox to the caller.
   one EC and one KEM one-time prekey when available. If no one-time KEM key
   remains, the bundle uses the last-resort key.
 - `POST /messages` queues an `INITIAL` or `RATCHET` envelope for `recipientUserId`
-  and `recipientDeviceId`. Its `content` encodes version 1 protocol JSON in UTF-8.
+  and `recipientDeviceId`. Include the `recipientIdentityKey` the message was encrypted for,
+  also on retries: `409 IDENTITY_CHANGED` means the old session cannot be used. `content`
+  encodes version 1 protocol JSON in UTF-8.
 - `GET /messages` returns up to 50 pending envelopes for the caller.
   `DELETE /messages/{id}` acknowledges and removes one from that inbox.
 
 The legacy `POST /messages/send` and `POST /messages/get` still return HTTP 501.
 
+### Private photo transfers
+
+The normal inbox carries the encrypted **description** of a photo, not the image. Do not remove an `INITIAL` or `RATCHET` envelope because its associated photo expired. It can still establish or advance a recipient's session. The photo queue holds only client-encrypted bytes, with a separate transfer ID and receipt. All routes require the same bearer authentication as the inbox; do not log bodies or receipt proofs.
+
+| Request | Purpose |
+| --- | --- |
+| `PUT /photos/capability` | Advertise that this installation understands photo messages. |
+| `PUT /photos/{transferId}?recipient={userId}` | Upload `application/octet-stream` ciphertext with `X-Recipient-Identity-Key` (the pinned bundle identity) and `X-Receipt-Hash` (lowercase hex SHA-256 of the 32 raw receipt-proof bytes). A successful response gives the transfer state and `expiresAt` in epoch milliseconds. |
+| `GET /photos/{transferId}` | Fetch the bytes as the intended recipient. Fetch does not acknowledge delivery. |
+| `PUT /photos/{transferId}/receipt` | Recipient submits `{"receipt":"<hex proof>"}` only after verifying and saving the picture. |
+| `GET /photos/{transferId}/status` | Sender checks `QUEUED`, `DELIVERED` or `EXPIRED` and verifies any delivery proof. |
+
+Use the same recipient identity for the binary PUT, descriptor envelope and their retries. The binary PUT requires the canonical Base64 protocol identity (33 decoded bytes, `0x05` prefix). A missing or malformed pin is a bad request; a stale pin returns `409 IDENTITY_CHANGED`, even on a retry. Stop the old job rather than substituting a new pin. A matching retry returns the original transfer metadata without another charge.
+
+During an account transfer, new photo uploads (including retries) in either direction and capability changes return `423 ACCOUNT_TRANSFER_IN_PROGRESS`. The old phone can still download and acknowledge its inbox. Approval returns `409 PENDING_MESSAGES` until inbound envelopes are drained and inbound photo bytes are acknowledged or expire. A photo uploaded without a usable descriptor may have to expire; canceling the transfer allows message delivery to resume. Canceling, timeout or failed completion does not clear opt-in.
+
+A completed move requires fresh photo opt-in. The replacement phone cannot inherit downloads, acknowledgments or sender receipts from its predecessor. Previously accepted outgoing bytes remain available to the original recipient until acknowledgment or expiry; the account's quota does not reset on a move. The photo blob itself uses a per-photo key; the identity-bound protocol envelope carries the key and proof.
+
+The maximum encrypted body is 2 MiB including encryption overhead. Pending ciphertext across the service is capped at **100 GiB** (107,374,182,400 bytes). Reject new work at capacity rather than evicting accepted transfers. The quota is not a filesystem size guarantee: provision separate headroom for indexes, database overhead, WAL and backups. Pictures expire **14 days from first acceptance**; repeating an upload is not a TTL extension. Acknowledgment or expiry releases the live payload, not copies in historical backups. Define backup retention separately and use HTTPS, including at the reverse proxy.
+
+Each account shares **10 GiB** (10,737,418,240 bytes) across all its pending incoming and outgoing pictures. A self-send counts once. Each transfer also counts only once toward the server-wide cap. The server measures actual encrypted bytes, not a size claimed by the client. `photo.queue.user-bytes` can lower the per-account ceiling but cannot raise it. The separate incoming mailbox and sender-to-recipient limits still apply. Exceeding an account or mailbox allowance returns HTTP 429; exhausting the shared server capacity returns 507. Neither evicts an existing picture. Download alone does not free capacity; verified receipt or expiry does. This is a server queue limit, not a cap on local chat history.
+
+A retry after expiry is a new transfer for the same logical chat message. It does not rewind a ratchet or reuse a photo key/nonce. A missing receipt means *delivery unconfirmed*, not proof that the recipient never saved the picture.
+
 ## Upgrade an existing database
 
-At startup, Flyway applies [V1 through V3](src/main/resources/db/migration) to an
+At startup, Flyway applies [the versioned migrations](src/main/resources/db/migration) to an
 empty database. V2 widens both KEM columns. V3 adds account bundle counters and
 creates the protocol tables. Hibernate then validates the schema. Flyway does not
 automatically baseline a nonempty schema without migration history.
@@ -97,22 +127,25 @@ shutdown. Never connect the old image to the restored database.
   and sequence positions.
 
 Start the new app on the managed or V1-baselined copy. Verify migration history
-through V3, row counts, readiness and a real client-signed `GET /account/status`
+through V7 (V5 account transfer, V6 photo queue, V7 sender quota index), row counts,
+readiness and a real client-signed `GET /account/status`
 before routing traffic. For rollback, use a schema-compatible app and, if
 needed, restore the verified backup to a separate database.
 
 ## Production
 
-Every push to `main`, including a merge, automatically deploys to production
-after [CI](.github/workflows/maven.yml) passes. To retry, manually dispatch the
-workflow on `main`; CI runs again. Pull requests, tags and other branches run CI only.
+There is no automatic deployment: [CI](.github/workflows/maven.yml) only builds and
+tests. Production is deployed by hand on the server, from a checkout of the commit
+to deploy:
 
-**Before merging, pushing or dispatching this upgrade on `main` with existing
-data**, [back up and migrate an isolated restore](#upgrade-an-existing-database).
-Confirm Compose will use the verified copy. Do not deploy against an unreconciled schema.
+1. Copy `Dockerfile`, `compose.yml`, `pom.xml`, `mvnw`, `.mvn/` and `src/` into the
+   deployment directory. Keep the server-only `.env` (`DB_USER`, `DB_PASSWORD`) and
+   `compose.override.yml` there.
+2. Run `docker compose build app`, then `docker compose up -d --no-build --wait app`,
+   which waits for the readiness healthcheck.
 
-The self-hosted runner uses the `production` environment's `DB_USER` and
-`DB_PASSWORD` secrets, builds the app before replacing it and waits up to
-180 seconds for readiness. Keep PostgreSQL private. Terminate HTTPS at a
-reverse proxy on the host, forwarding `/api/v1` unchanged to the loopback
-binding. Keep the readiness endpoint internal.
+**Before deploying this upgrade with existing data**, [back up and migrate an isolated
+restore](#upgrade-an-existing-database). Do not deploy against an unreconciled schema.
+
+Keep PostgreSQL private. Terminate HTTPS at a reverse proxy on the host, forwarding
+`/api/v1` unchanged to the loopback binding. Keep the readiness endpoint internal.

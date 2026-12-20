@@ -99,8 +99,7 @@ public class AccountService {
     }
 
     public AccountEntity authenticateUser(@NonNull String jwt) throws DigitalException {
-        String uuid = jwtService.verifyJWT(jwt);
-        return getUserFromUUID(uuid);
+        return jwtService.verifyAccount(jwt);
     }
 
     public AccountEntity getUserFromUUID(String uuid) {

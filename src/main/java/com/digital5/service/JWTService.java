@@ -26,9 +26,9 @@ import java.util.Base64;
 @Service
 public class JWTService {
 
-    private static final long JWT_MAX_AGE = 1;
+    private static final long JWT_MAX_AGE = 15;
     private static final long CLOCK_SKEW_SECONDS = 60;
-    private static final ChronoUnit JWT_MAX_AGE_UNIT = ChronoUnit.DAYS;
+    private static final ChronoUnit JWT_MAX_AGE_UNIT = ChronoUnit.MINUTES;
     private static final String EXPECTED_ALGORITHM = "XEdDSA";
     private static final String EXPECTED_TYPE = "JWT";
 
@@ -52,9 +52,9 @@ public class JWTService {
      * and XEdDSA signature against the user's stored identity key.
      *
      * @param token the full JWT string (header.payload.signature)
-     * @return the UUID of the authenticated user, or null if verification fails
+     * @return the authenticated account snapshot, including its photo generation
      */
-    public String verifyJWT(String token) throws DigitalException {
+    public AccountEntity verifyAccount(String token) throws DigitalException {
         try {
             if (token == null || token.isBlank()) {
                 throw new DigitalException(HttpStatus.BAD_REQUEST, "JWT token is missing.");
@@ -76,21 +76,24 @@ public class JWTService {
             if (!payloadRoot.has("sub")) {
                 throw reject("payload has no sub claim");
             }
-            String uuid = payloadRoot.get("sub").asString();
+            String uuid = payloadRoot.path("sub").asString(null);
+            if (uuid == null) throw reject("payload has no sub claim");
 
-            // 3. Verify signature before hitting the DB (prevents DoS via forged tokens)
+            // Capture the account generation BEFORE checking the stored signing key. A request
+            // already in flight at rollover must never acquire the replacement phone's authority.
+            AccountEntity account = accountService.getUserFromUUID(uuid);
+            // 3. Verify signature against the stored identity
             String signedData = parts[0] + "." + parts[1];
-            if (uuid == null || !publicKeyService.verifySignature(uuid, signedData, parts[2])) {
+            if (!publicKeyService.verifySignature(uuid, signedData, parts[2])) {
                 throw reject("signature verification failed for sub " + uuid);
             }
 
-            // 4. Validate payload claims (DB lookup + timestamp checks)
-            String validatedUuid = validatePayload(parts[1]);
-            if (validatedUuid == null) {
+            // 4. Check timestamps against the same payload and account snapshot.
+            if (!validatePayload(payloadRoot, account)) {
                 throw new DigitalException(HttpStatus.BAD_REQUEST, "Invalid JWT token format.");
             }
 
-            return validatedUuid;
+            return account;
         } catch (DigitalException e) {
             throw e;
         } catch (IllegalArgumentException e) {
@@ -120,20 +123,13 @@ public class JWTService {
         }
     }
 
-    private String validatePayload(String payloadBase64url) throws DigitalException {
+    private boolean validatePayload(JsonNode root, AccountEntity account) throws DigitalException {
         try {
-            String payloadJson = decodeBase64url(payloadBase64url);
-            JsonNode root = objectMapper.readTree(payloadJson);
-
-            if (!root.has("sub")) {
-                return null;
-            }
             String uuid = root.get("sub").asString();
 
-            AccountEntity account = accountService.getUserFromUUID(uuid);
             if (account == null) {
                 Logger.log(LogLevel.WARN, "JWT rejected: no account for sub " + uuid);
-                return null;
+                return false;
             }
 
             Instant now = Instant.now();
@@ -141,37 +137,34 @@ public class JWTService {
             // Validate iat (issued at): must be present and in the past
             if (!root.has("iat")) {
                 Logger.log(LogLevel.WARN, "JWT rejected: missing iat for " + uuid);
-                return null;
+                return false;
             }
             Instant issuedAt = Instant.ofEpochSecond(root.get("iat").asLong());
             if (issuedAt.isAfter(now.plusSeconds(CLOCK_SKEW_SECONDS))) {
                 Logger.log(LogLevel.WARN, "JWT rejected: iat " + issuedAt + " is after server time " + now
                         + " (client clock ahead by " + Duration.between(now, issuedAt).toSeconds() + "s) for " + uuid);
-                return null;
+                return false;
             }
 
             // Validate exp (expires at): must be present and in the future
             if (!root.has("exp")) {
                 Logger.log(LogLevel.WARN, "JWT rejected: missing exp for " + uuid);
-                return null;
+                return false;
             }
             Instant expiresAt = Instant.ofEpochSecond(root.get("exp").asLong());
             if (expiresAt.isBefore(now)) {
                 Logger.log(LogLevel.WARN, "JWT rejected: exp " + expiresAt + " is before server time " + now + " for " + uuid);
-                return null;
+                return false;
             }
 
             // Reject tokens with unreasonably long validity
             Instant maxExpiry = now.plus(JWT_MAX_AGE, JWT_MAX_AGE_UNIT);
             if (expiresAt.isAfter(maxExpiry)) {
                 Logger.log(LogLevel.WARN, "JWT rejected: exp " + expiresAt + " is later than max validity " + maxExpiry + " for " + uuid);
-                return null;
+                return false;
             }
 
-            return account.getUuid();
-          //todo check if everything was catched
-        } catch (JacksonException e) {
-            throw new DigitalException(HttpStatus.INTERNAL_SERVER_ERROR, "Could not parse JWT");
+            return true;
         } catch (AssertionError e) {
             throw new DigitalException(HttpStatus.BAD_REQUEST, "Invalid Authentication");
         }

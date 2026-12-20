@@ -26,6 +26,8 @@ public class SecurityConfig {
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/account/register").permitAll()
+                        // The new phone has no registered key yet; the request proves itself.
+                        .requestMatchers(HttpMethod.POST, "/account/transfer/complete").permitAll()
                         .requestMatchers(HttpMethod.GET, "/actuator/health/readiness").permitAll()
                         .requestMatchers(HttpMethod.GET, "/credentials/params").permitAll()
                         .requestMatchers(HttpMethod.POST, "/credentials/profile-key").permitAll()
