@@ -45,6 +45,15 @@ public class ProtocolDevice {
         kemKeySignature = upload.kemPreKey().signature();
     }
 
+    /** Replaces every key of this device with a new phone's keys and forgets per-phone state. */
+    public void replace(KeyUpload upload) {
+        identityKey = upload.identityKey();
+        updateKeys(upload);
+        consumedEcId = null;
+        consumedKemId = null;
+        pushToken = null;
+    }
+
     public SignedEcPreKey signedPreKey() {
         return new SignedEcPreKey(signedKeyId, signedKey, signedKeySignature);
     }

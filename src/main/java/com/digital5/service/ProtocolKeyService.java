@@ -45,21 +45,62 @@ public class ProtocolKeyService {
     private final ProtocolOneTimeKeyRepository oneTimes;
     private final XEdDsaVerifier verifier;
     private final Validator validator;
+    private final TransferLock transferLock;
 
     public void register(String userId, KeyUpload upload) throws DigitalException {
         if (!validator.validate(upload).isEmpty()) {
             throw invalid("key upload");
         }
         byte[] identity = verifyUpload(upload);
-        HexFormat hex = HexFormat.of();
         // Keep the existing JWT identity lookup compatible with both registration formats.
-        authKeys.save(new PublicKeysEntity(userId, hex.formatHex(identity),
+        authKeys.save(authKey(userId, identity, upload));
+        ProtocolDevice device = devices.save(new ProtocolDevice(userId, upload));
+        addOneTimes(device, identity, upload.oneTimePreKeys(), upload.oneTimeKemPreKeys());
+    }
+
+    /**
+     * Moves an account to a new phone: the identity key used for JWTs and prekey bundles is
+     * replaced and every old prekey is discarded. The caller must hold the account lock and
+     * have checked that the old phone approved exactly {@code upload.identityKey()}.
+     */
+    public void replaceIdentity(String userId, KeyUpload upload) throws DigitalException {
+        if (!validator.validate(upload).isEmpty()) {
+            throw invalid("key upload");
+        }
+        byte[] identity = verifyUpload(upload);
+        PublicKeysEntity current = authKeys.findById(userId).orElseThrow(ProtocolKeyService::notFound);
+        String identityHex = HexFormat.of().formatHex(identity);
+        if (current.getIdentityKey().equalsIgnoreCase(identityHex)) {
+            throw new DigitalException(HttpStatus.CONFLICT, "The new identity key equals the current one.");
+        }
+        if (authKeys.existsByIdentityKeyIgnoreCase(identityHex)) {
+            throw new DigitalException(HttpStatus.CONFLICT, "Identity key already registered.");
+        }
+        PublicKeysEntity replacement = authKey(userId, identity, upload);
+        current.setIdentityKey(replacement.getIdentityKey());
+        current.setPreKey(replacement.getPreKey());
+        current.setPreKeySignature(replacement.getPreKeySignature());
+        current.setKemKey(replacement.getKemKey());
+        current.setKemKeySignature(replacement.getKemKeySignature());
+
+        oneTimes.deleteAllForUser(userId);
+        ProtocolDevice device = devices.findById(userId).orElse(null);
+        if (device == null) {
+            device = devices.save(new ProtocolDevice(userId, upload));
+        } else {
+            device.replace(upload);
+        }
+        addOneTimes(device, identity, upload.oneTimePreKeys(), upload.oneTimeKemPreKeys());
+    }
+
+    private static PublicKeysEntity authKey(String userId, byte[] identity, KeyUpload upload)
+            throws DigitalException {
+        HexFormat hex = HexFormat.of();
+        return new PublicKeysEntity(userId, hex.formatHex(identity),
                 hex.formatHex(decode(upload.signedPreKey().publicKey(), "signedPreKey"), 1, 33),
                 hex.formatHex(decode(upload.signedPreKey().signature(), "signature")),
                 hex.formatHex(decode(upload.kemPreKey().publicKey(), "kemPreKey"), 1, 1569),
-                hex.formatHex(decode(upload.kemPreKey().signature(), "signature"))));
-        ProtocolDevice device = devices.save(new ProtocolDevice(userId, upload));
-        addOneTimes(device, identity, upload.oneTimePreKeys(), upload.oneTimeKemPreKeys());
+                hex.formatHex(decode(upload.kemPreKey().signature(), "signature")));
     }
 
     public void upload(String userId, KeyUpload upload) throws DigitalException {
@@ -104,6 +145,7 @@ public class ProtocolKeyService {
                 : lockAccount(requesterFirst ? targetId : requesterId);
         AccountEntity requester = requesterFirst ? first : second;
         AccountEntity target = requesterFirst ? second : first;
+        transferLock.requireUnlocked(requesterId, targetId);
         ProtocolDevice device = findDevice(targetId);
 
         long window = System.currentTimeMillis() / WINDOW_MS;

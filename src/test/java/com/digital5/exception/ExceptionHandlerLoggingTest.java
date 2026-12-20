@@ -22,7 +22,7 @@ class ExceptionHandlerLoggingTest {
         var fatal = handler.handleErrors(new AssertionError("marker-fatal", cause));
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
-        assertThat(response.getBody()).contains("An unknown error occurred.");
+        assertThat(response.getBody()).containsEntry("message", "An unknown error occurred.");
         assertThat(fatal).isEqualTo(response);
         assertThat(output.getAll()).doesNotContain("marker-", "Caused by:")
                 .contains("IllegalStateException", "SQLSTATE", "22001", "AssertionError");
@@ -33,7 +33,7 @@ class ExceptionHandlerLoggingTest {
         var response = handler.handleErrors(new DigitalException(HttpStatus.BAD_REQUEST, "marker-client"));
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
-        assertThat(response.getBody()).contains("marker-client");
+        assertThat(response.getBody()).containsEntry("message", "marker-client");
         assertThat(output.getAll()).doesNotContain("marker-client").contains("DigitalException", "400");
     }
 }

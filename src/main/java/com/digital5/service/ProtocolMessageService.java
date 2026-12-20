@@ -39,12 +39,24 @@ public class ProtocolMessageService {
     private final JsonMapper jsonMapper;
     private final AccountRepository accounts;
     private final ApplicationEventPublisher events;
+    private final TransferLock transferLock;
+
+    public static final String IDENTITY_CHANGED = "IDENTITY_CHANGED";
 
     @Transactional
     public Envelope send(AccountEntity account, SendEnvelope envelope) throws DigitalException {
-        ProtocolDevice sender = devices.findById(account.getUuid()).orElseThrow(ProtocolMessageService::deviceNotFound);
-        if (!devices.existsById(envelope.recipientUserId())) {
-            throw deviceNotFound();
+        String senderId = account.getUuid();
+        String recipientId = envelope.recipientUserId();
+        // Holding both account locks makes the transfer check and the insert atomic with
+        // respect to a transfer approval, which requires an empty queue under the same lock.
+        lockAccounts(senderId, recipientId);
+        transferLock.requireUnlocked(senderId, recipientId);
+        ProtocolDevice sender = devices.findById(senderId).orElseThrow(ProtocolMessageService::deviceNotFound);
+        ProtocolDevice recipient = devices.findById(recipientId).orElseThrow(ProtocolMessageService::deviceNotFound);
+        byte[] expected = decode(envelope.recipientIdentityKey(), 33, 5, "recipientIdentityKey");
+        if (!Arrays.equals(expected, decode(recipient.getIdentityKey(), "recipient identity"))) {
+            throw new DigitalException(HttpStatus.CONFLICT, IDENTITY_CHANGED,
+                    "The recipient moved to a new phone. Start a new session.");
         }
         validateContent(envelope, sender.getIdentityKey());
         Envelope saved = envelopes.save(new ProtocolEnvelope(null, account.getUuid(), envelope.recipientUserId(),
@@ -133,6 +145,16 @@ public class ProtocolMessageService {
         if (!value.isIntegralNumber() || !value.canConvertToLong()
                 || value.longValue() < 0 || value.longValue() > MAX_KEY_ID) {
             throw invalid(field);
+        }
+    }
+
+    private void lockAccounts(String first, String second) throws DigitalException {
+        // Always lock in the same order to avoid deadlocks between two senders.
+        String low = first.compareTo(second) <= 0 ? first : second;
+        String high = low.equals(first) ? second : first;
+        accounts.lockByUuid(low).orElseThrow(ProtocolMessageService::deviceNotFound);
+        if (!high.equals(low)) {
+            accounts.lockByUuid(high).orElseThrow(ProtocolMessageService::deviceNotFound);
         }
     }
 
