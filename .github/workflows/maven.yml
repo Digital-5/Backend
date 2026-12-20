@@ -1,34 +1,84 @@
-# This workflow will build a Java project with Maven, and cache/restore any dependencies to improve the workflow execution time
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-java-with-maven
+name: Java CI and production deployment
 
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support
-# documentation.
-
-name: Java with Maven
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-on:
-  push:
-    branches: [ "main" ]
-
 jobs:
-  build:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      is_main: ${{ steps.ref.outputs.is_main }}
+    steps:
+      - name: Match the exact main ref (Actions expressions ignore case)
+        id: ref
+        run: |
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            echo 'is_main=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Verify with disposable PostgreSQL 17
+        shell: bash
+        env:
+          SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+        run: |
+          POSTGRES_USER="ci_$(openssl rand -hex 8)"
+          POSTGRES_PASSWORD=$(openssl rand -hex 32)
+          printf '::add-mask::%s\n' "$POSTGRES_USER" "$POSTGRES_PASSWORD"
+          export POSTGRES_USER POSTGRES_PASSWORD
 
+          db=$(docker run --detach --rm --publish 127.0.0.1::5432 \
+            --env POSTGRES_USER --env POSTGRES_PASSWORD --env POSTGRES_DB=ci postgres:17-alpine)
+          trap 'docker stop "$db" >/dev/null' EXIT
+          SECONDS=0
+          until docker exec "$db" pg_isready -q -h 127.0.0.1 -U "$POSTGRES_USER" -d ci; do
+            if (( SECONDS >= 60 )); then
+              echo "PostgreSQL did not become ready within 60 seconds" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+
+          endpoint=$(docker port "$db" 5432/tcp)
+          export SPRING_DATASOURCE_URL="jdbc:postgresql://$endpoint/ci"
+          export SPRING_DATASOURCE_USERNAME="$POSTGRES_USER"
+          export SPRING_DATASOURCE_PASSWORD="$POSTGRES_PASSWORD"
+          sh mvnw --batch-mode --no-transfer-progress verify
+
+  deploy:
+    needs: ci
+    if: >-
+      needs.ci.result == 'success' &&
+      needs.ci.outputs.is_main == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && !github.event.deleted))
     runs-on: self-hosted
     environment: production
-
-    env:
-        DB_USER: ${{ secrets.DB_USER }}
-        DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-
+    concurrency:
+      group: backend-production
+      cancel-in-progress: false
+    timeout-minutes: 20
     steps:
-    - uses: actions/checkout@v4
-
-    - name: Deploy with Compose
-      run: |
-        docker compose down --remove-orphans
-        docker compose up --build -d
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and wait for readiness
+        shell: bash
+        env:
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          docker compose build app
+          docker compose up --detach --no-build --wait --wait-timeout 180 app
