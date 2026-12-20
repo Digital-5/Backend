@@ -1,4 +1,4 @@
-name: Java CI and production deployment
+name: Java CI
 
 on:
   pull_request:
@@ -12,15 +12,7 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    outputs:
-      is_main: ${{ steps.ref.outputs.is_main }}
     steps:
-      - name: Match the exact main ref (Actions expressions ignore case)
-        id: ref
-        run: |
-          if [ "$GITHUB_REF" = refs/heads/main ]; then
-            echo 'is_main=true' >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -56,29 +48,3 @@ jobs:
           export SPRING_DATASOURCE_USERNAME="$POSTGRES_USER"
           export SPRING_DATASOURCE_PASSWORD="$POSTGRES_PASSWORD"
           sh mvnw --batch-mode --no-transfer-progress verify
-
-  deploy:
-    needs: ci
-    if: >-
-      needs.ci.result == 'success' &&
-      needs.ci.outputs.is_main == 'true' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' && !github.event.deleted))
-    runs-on: self-hosted
-    environment: production
-    concurrency:
-      group: backend-production
-      cancel-in-progress: false
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build and wait for readiness
-        shell: bash
-        env:
-          DB_USER: ${{ secrets.DB_USER }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-        run: |
-          docker compose build app
-          docker compose up --detach --no-build --wait --wait-timeout 180 app
