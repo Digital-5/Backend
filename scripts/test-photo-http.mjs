@@ -62,8 +62,8 @@ async function saveValidated(dir, downloaded, descriptor, sender, recipient) {
     assert((await readFile(path)).equals(jpeg), 'Saved file failed recipient read-back');
 }
 
-function envelopeFor(recipient, message) {
-    return {recipientUserId: recipient.id, recipientDeviceId: 1,
+function envelopeFor(recipient, recipientIdentityKey, message) {
+    return {recipientUserId: recipient.id, recipientDeviceId: 1, recipientIdentityKey,
         type: lib.messageType(message), content: lib.serializeMessage(message)};
 }
 
@@ -76,10 +76,9 @@ function assertOpaque(envelope, descriptor) {
     }
 }
 
-async function enqueueConversation(alice, bob, descriptor) {
-    const bundle = await (await request('GET', `/keys/${bob.id}/1/bundle`, alice)).json();
+async function enqueueConversation(alice, bob, descriptor, bundle) {
     const initial = await lib.pqxdhInitiate(alice.identity, bundle, Buffer.from(codec.encodePhoto(descriptor)));
-    const body = envelopeFor(bob, initial.initialMessage);
+    const body = envelopeFor(bob, bundle.identityKey, initial.initialMessage);
     assert.equal(body.type, 'INITIAL');
     assertOpaque(body, descriptor);
     const post = (json, status) => request('POST', '/messages', alice, {json, status});
@@ -89,7 +88,7 @@ async function enqueueConversation(alice, bob, descriptor) {
     const replay = await (await post(body, [200, 201])).json();
     assert(replay.content === sent.content, 'Replay changed ciphertext');
     const next = await lib.encrypt(initial.session, Buffer.from(followingText));
-    const text = await (await post(envelopeFor(bob, next.message), 201)).json();
+    const text = await (await post(envelopeFor(bob, bundle.identityKey, next.message), 201)).json();
     return {photoId: sent.id, replayId: replay.id, textId: text.id};
 }
 
@@ -105,8 +104,9 @@ async function lifecycle(dir) {
     const receipt = (user, value, status) => request('PUT', path + '/receipt', user, {json: {receipt: value}, status});
     const {proof, key, ciphertext, receiptHash} = codec.sealPhoto(jpeg.toString('base64'), id, transfer, alice.id, bob.id);
     assert(/^[0-9a-f]{64}$/.test(proof) && hexHash(Buffer.from(proof, 'hex')) === receiptHash, 'Wrong proof commitment');
+    const bundle = await (await request('GET', `/keys/${bob.id}/1/bundle`, alice)).json();
     const queued = await (await request('PUT', `${path}?recipient=${bob.id}`, alice, {
-        body: ciphertext, headers: {'Content-Type': binary, 'X-Receipt-Hash': receiptHash},
+        body: ciphertext, headers: {'Content-Type': binary, 'X-Receipt-Hash': receiptHash, 'X-Recipient-Identity-Key': bundle.identityKey},
     })).json();
     assert.equal(queued.state, 'QUEUED');
     assert(Number.isSafeInteger(queued.expiresAt) && queued.expiresAt > Date.now(), 'Missing future expiry in ms');
@@ -118,7 +118,7 @@ async function lifecycle(dir) {
     }
     await assertQueued();
     const descriptor = {v: 1, kind: 'photo', id, transfer, key, proof, expiresAt: queued.expiresAt};
-    const {photoId, replayId, textId} = await enqueueConversation(alice, bob, descriptor);
+    const {photoId, replayId, textId} = await enqueueConversation(alice, bob, descriptor, bundle);
     // No recipient reads until both envelopes and the retry have been posted.
     for (const user of [alice, other]) await request('GET', path, user, {status: 404});
     for (const user of [bob, other]) await request('GET', path + '/status', user, {status: 404});

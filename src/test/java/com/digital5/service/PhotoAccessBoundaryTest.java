@@ -29,6 +29,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest(properties = {
+        "spring.datasource.driver-class-name=org.h2.Driver", "spring.datasource.username=sa", "spring.datasource.password=",
         "spring.datasource.url=jdbc:h2:mem:photo_access_boundary;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE",
         "D5_FIREBASE_PROJECT_ID="
 })
@@ -46,14 +47,14 @@ class PhotoAccessBoundaryTest extends PhotoQueueFixture {
 
     @BeforeEach
     void queuePhoto() throws Exception {
-        // Only token verification is stubbed; the security chain resolves each stored account.
+        // Stub only token verification; the real service checks the stored account generation.
         mvc = MockMvcBuilders.webAppContextSetup(context).addFilters(security).build();
         addAccount(other, true);
         for (String actor : new String[]{sender, recipient, other}) {
-            when(jwt.verifyJWT(token(actor))).thenReturn(actor);
+            when(jwt.verifyAccount(token(actor))).thenReturn(actor(actor));
         }
-        queue.enable(recipient);
-        queued = queue.upload(sender, recipient, id, bytes, hash);
+        queue.enable(actor(recipient));
+        queued = queue.upload(actor(sender), recipient, FIXTURE_IDENTITY, id, bytes, hash);
     }
 
     @ParameterizedTest(name = "unrelated account sees only not-found (delivered={0})")
@@ -85,7 +86,7 @@ class PhotoAccessBoundaryTest extends PhotoQueueFixture {
         String secondHash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                 .digest(HexFormat.of().parseHex(secondReceipt)));
         byte[] secondBytes = {7, 8, 9};
-        var secondQueued = queue.upload(other, recipient, second, secondBytes, secondHash);
+        var secondQueued = queue.upload(actor(other), recipient, FIXTURE_IDENTITY, second, secondBytes, secondHash);
         long before = pendingBytes();
 
         expectError(ack(recipient, second, receipt), HttpStatus.BAD_REQUEST, "Invalid photo transfer or receipt.");
@@ -134,8 +135,6 @@ class PhotoAccessBoundaryTest extends PhotoQueueFixture {
         var reader = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
                 DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
         var body = reader.readTree(result.getResponse().getContentAsByteArray());
-        // The advice returns a String; the JSON converter may quote the entire envelope.
-        if (body.isString()) body = reader.readTree(body.asString());
         assertEquals(json.valueToTree(Map.of("status", code.toString(), "message", safeMessage)), body);
     }
 

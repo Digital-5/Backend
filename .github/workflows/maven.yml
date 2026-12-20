@@ -21,6 +21,13 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
+      - name: Enable private PostgreSQL restart and contention tests
+        shell: bash
+        run: |
+          pg_bin=$(pg_config --bindir)
+          test -x "$pg_bin/initdb"
+          test -x "$pg_bin/pg_ctl"
+          printf 'D5_PHOTO_PG_BIN=%s\n' "$pg_bin" >> "$GITHUB_ENV"
       - name: Verify with disposable PostgreSQL 17
         shell: bash
         env:

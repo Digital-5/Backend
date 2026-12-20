@@ -56,6 +56,7 @@ async function send(from, to, message) {
     const body = {
         recipientUserId: to.id,
         recipientDeviceId: deviceId,
+        recipientIdentityKey: to.publicUpload.identityKey,
         type: messageType(message),
         content: serializeMessage(message),
     };
@@ -160,7 +161,7 @@ await ack(alice, receivedReply.id);
 const followup = await encrypt(reply.session, bytes('ratchet established'));
 assert.equal(messageType(followup.message), 'RATCHET');
 await request('/messages', {method: 'POST', user: alice, status: 400, body: {
-    recipientUserId: bob.id, recipientDeviceId: deviceId, type: 'INITIAL', content: serializeMessage(followup.message),
+    recipientUserId: bob.id, recipientDeviceId: deviceId, recipientIdentityKey: bob.publicUpload.identityKey, type: 'INITIAL', content: serializeMessage(followup.message),
 }});
 await send(alice, bob, followup.message);
 const [receivedFollowup] = await pending(bob);

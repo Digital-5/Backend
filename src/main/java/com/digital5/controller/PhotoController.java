@@ -37,12 +37,13 @@ public class PhotoController {
     public void enable(@AuthenticationPrincipal AccountEntity account, HttpServletRequest request)
             throws IOException, DigitalException {
         if (request.getInputStream().read() != -1) throw badRequest("Expected an empty body.");
-        photos.enable(account.getUuid());
+        photos.enable(account);
     }
 
     @PutMapping(value = "/{id}", consumes = MediaType.APPLICATION_OCTET_STREAM_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
     public Status upload(@AuthenticationPrincipal AccountEntity account, @PathVariable String id,
                          @RequestParam String recipient, @RequestHeader("X-Receipt-Hash") String hash,
+                         @RequestHeader("X-Recipient-Identity-Key") String recipientIdentityKey,
                          HttpServletRequest request) throws IOException, DigitalException {
         if (request.getContentType() == null) {
             throw new DigitalException(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Expected application/octet-stream.");
@@ -52,20 +53,20 @@ public class PhotoController {
         if (!HEX_32_BYTES.matcher(hash).matches()) throw badRequest("Invalid receipt hash.");
         byte[] ciphertext = readBounded(request, MAX_CIPHERTEXT);
         if (ciphertext.length == 0) throw badRequest("Expected photo ciphertext.");
-        return photos.upload(account.getUuid(), recipientId, transfer, ciphertext, hash);
+        return photos.upload(account, recipientId, recipientIdentityKey, transfer, ciphertext, hash);
     }
 
     @GetMapping(value = "/{id}", produces = MediaType.APPLICATION_OCTET_STREAM_VALUE)
     public ResponseEntity<byte[]> download(@AuthenticationPrincipal AccountEntity account, @PathVariable String id)
             throws DigitalException {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .body(photos.download(account.getUuid(), uuid(id)));
+                .body(photos.download(account, uuid(id)));
     }
 
     @GetMapping(value = "/{id}/status", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<Status> status(@AuthenticationPrincipal AccountEntity account, @PathVariable String id)
             throws DigitalException {
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(photos.status(account.getUuid(), uuid(id)));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(photos.status(account, uuid(id)));
     }
 
     @PutMapping(value = "/{id}/receipt", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -86,7 +87,7 @@ public class PhotoController {
         }
         String receipt = object.get("receipt").asString();
         if (!HEX_32_BYTES.matcher(receipt).matches()) throw badRequest("Invalid receipt proof.");
-        photos.acknowledge(account.getUuid(), transfer, receipt);
+        photos.acknowledge(account, transfer, receipt);
     }
 
     private static byte[] readBounded(HttpServletRequest request, int max) throws IOException, DigitalException {

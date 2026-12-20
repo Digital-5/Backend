@@ -19,6 +19,8 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.*;
 
 @SpringBootTest(properties = {
+        "spring.datasource.driver-class-name=",
+        "spring.datasource.username=${photo.test.username:sa}", "spring.datasource.password=${photo.test.password:}",
         "spring.datasource.url=${photo.test.quota-database:jdbc:h2:mem:photo_quota;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE}",
         "D5_FIREBASE_PROJECT_ID=", "photo.queue.global-bytes=16",
         "photo.queue.recipient-count=3", "photo.queue.recipient-bytes=10",
@@ -36,34 +38,34 @@ class PhotoQueueQuotaTest extends PhotoQueueFixture {
 
     UUID send(String from, String to, int size) throws Exception {
         UUID transfer = UUID.randomUUID();
-        queue.upload(from, to, transfer, new byte[size], hash);
+        queue.upload(actor(from), to, FIXTURE_IDENTITY, transfer, new byte[size], hash);
         return transfer;
     }
 
     String participant() throws Exception {
         String user = UUID.randomUUID().toString();
         addAccount(user, true);
-        queue.enable(user);
+        queue.enable(actor(user));
         return user;
     }
 
     @Test
     void mailboxAndPairByteCapsAreInclusiveAndDuplicatesNeverSpendCapacity() throws Exception {
-        queue.enable(recipient);
+        queue.enable(actor(recipient));
         var first = send(sender, recipient, 6);
         denied(HttpStatus.TOO_MANY_REQUESTS, () -> send(sender, recipient, 1)); // pair bytes
         String other = participant();
         var second = send(other, recipient, 4);
         denied(HttpStatus.TOO_MANY_REQUESTS, () -> send(other, recipient, 1)); // mailbox bytes
-        assertEquals(queue.status(sender, first), queue.upload(sender, recipient, first, new byte[6], hash));
-        queue.acknowledge(recipient, second, receipt);
+        assertEquals(queue.status(actor(sender), first), queue.upload(actor(sender), recipient, FIXTURE_IDENTITY, first, new byte[6], hash));
+        queue.acknowledge(actor(recipient), second, receipt);
         send(other, recipient, 4);
-        assertArrayEquals(new byte[6], queue.download(recipient, first));
+        assertArrayEquals(new byte[6], queue.download(actor(recipient), first));
     }
 
     @Test
     void pairCountLeavesRoomForOtherSendersAndExpiredRowsFreeSlotsBeforeAdmission() throws Exception {
-        queue.enable(recipient);
+        queue.enable(actor(recipient));
         UUID old = send(sender, recipient, 1);
         send(sender, recipient, 1);
         denied(HttpStatus.TOO_MANY_REQUESTS, () -> send(sender, recipient, 1));
@@ -72,12 +74,12 @@ class PhotoQueueQuotaTest extends PhotoQueueFixture {
         denied(HttpStatus.TOO_MANY_REQUESTS, () -> send(other, recipient, 1));
         jdbc.update("UPDATE photo_transfer SET expires_at = 1 WHERE transfer_id = ?", old);
         send(sender, recipient, 1);
-        assertEquals("EXPIRED", queue.status(sender, old).state());
+        assertEquals("EXPIRED", queue.status(actor(sender), old).state());
     }
 
     @Test
     void admissionUsesTimeAtTheDecisionNotTheBeginningOfTheTransaction() throws Exception {
-        queue.enable(recipient);
+        queue.enable(actor(recipient));
         UUID expiring = send(sender, recipient, 6); // pair byte limit
         // Model a transaction that started before the deadline but cannot admit until after it.
         // Both PG and H2 can freeze CURRENT_TIMESTAMP at transaction start.
@@ -88,7 +90,7 @@ class PhotoQueueQuotaTest extends PhotoQueueFixture {
             jdbc.update("UPDATE photo_transfer SET expires_at = ? WHERE transfer_id = ?", deadline, expiring);
             assertDoesNotThrow(() -> Thread.sleep(30));
             assertDoesNotThrow(() -> send(sender, recipient, 6));
-            assertEquals("EXPIRED", assertDoesNotThrow(() -> queue.status(sender, expiring)).state());
+            assertEquals("EXPIRED", assertDoesNotThrow(() -> queue.status(actor(sender), expiring)).state());
         });
     }
 
@@ -106,9 +108,9 @@ class PhotoQueueQuotaTest extends PhotoQueueFixture {
             assertEquals(List.of(200, 507), Stream.of(
                     x.get(10, TimeUnit.SECONDS), y.get(10, TimeUnit.SECONDS)).sorted().toList());
         }
-        assertEquals(queue.status(sender, first), queue.upload(sender, a, first, new byte[6], hash));
-        queue.acknowledge(a, first, receipt);
-        queue.acknowledge(a, first, receipt);
+        assertEquals(queue.status(actor(sender), first), queue.upload(actor(sender), a, FIXTURE_IDENTITY, first, new byte[6], hash));
+        queue.acknowledge(actor(a), first, receipt);
+        queue.acknowledge(actor(a), first, receipt);
         send(sender, a, 6);
         denied(HttpStatus.INSUFFICIENT_STORAGE, () -> send(sender, participant(), 1));
     }

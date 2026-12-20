@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.UUID;
 
+import static com.digital5.service.PhotoQueueFixture.FIXTURE_IDENTITY;
 import static java.net.http.HttpRequest.BodyPublishers.noBody;
 import static java.net.http.HttpRequest.BodyPublishers.ofByteArray;
 import static java.net.http.HttpRequest.BodyPublishers.ofInputStream;
@@ -46,6 +47,7 @@ import static org.mockito.Mockito.when;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "server.address=127.0.0.1", "D5_FIREBASE_PROJECT_ID=",
+        "spring.datasource.driver-class-name=org.h2.Driver", "spring.datasource.username=sa", "spring.datasource.password=",
         "spring.datasource.url=jdbc:h2:mem:photo_http;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH"
 })
 class PhotoHttpTest {
@@ -58,7 +60,7 @@ class PhotoHttpTest {
     @Autowired ProtocolDeviceRepository devices;
     @Autowired ObjectMapper json;
     @Autowired JdbcTemplate jdbc;
-    // Stub token verification. The production filter still resolves each subject to a stored account.
+    // The filter consumes an account snapshot from the verifier; stub only that boundary.
     @MockitoBean JWTService jwt;
     private final HttpClient client = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY)
             .version(HttpClient.Version.HTTP_1_1).build();
@@ -92,7 +94,7 @@ class PhotoHttpTest {
     @Test
     void everyRouteRejectsAnonymousRequestsAndUnknownAccounts() throws Exception {
         String unknown = UUID.randomUUID().toString();
-        when(jwt.verifyJWT(unknown)).thenReturn(unknown);
+        // Unrecognized credential: the verifier supplies no authenticated account.
         for (String user : new String[]{null, unknown}) {
             int denied = user == null ? 403 : 401; // Existing SecurityConfig entry point vs. JWT account lookup.
             String path = "/" + UUID.randomUUID();
@@ -170,15 +172,21 @@ class PhotoHttpTest {
         String sender = account(), recipient = account();
         String path = "/" + UUID.randomUUID(), target = path + "?recipient=" + recipient;
         var body = ofByteArray(new byte[]{1});
-        send(request(target, sender).header("Content-Type", BINARY).PUT(body), 400);
+        send(request(target, sender).header("Content-Type", BINARY).header("X-Recipient-Identity-Key", FIXTURE_IDENTITY).PUT(body), 400);
+        send(request(target, sender).header("Content-Type", BINARY).header("X-Receipt-Hash", "a".repeat(64)).PUT(body), 400);
+        for (String wrongPin : List.of("not-base64", "BQ==", "A".repeat(44))) {
+            send(upload(sender, path, recipient, body).setHeader("X-Recipient-Identity-Key", wrongPin), 400);
+        }
         for (String hash : List.of("f".repeat(63), "G".repeat(64), "A".repeat(64))) {
             send(upload(sender, path, recipient, body).setHeader("X-Receipt-Hash", hash), 400);
         }
-        send(request(path, sender).header("Content-Type", BINARY).header("X-Receipt-Hash", "a".repeat(64)).PUT(body), 400);
+        send(request(path, sender).header("Content-Type", BINARY).header("X-Receipt-Hash", "a".repeat(64))
+                .header("X-Recipient-Identity-Key", FIXTURE_IDENTITY).PUT(body), 400);
         send(upload(sender, path, "1-2-3-4-5", body), 400);
         send(upload(sender, "/not-a-uuid", recipient, body), 400);
         send(upload(sender, path, recipient, noBody()), 400);
-        send(request(target, sender).header("X-Receipt-Hash", "a".repeat(64)).PUT(body), 415);
+        send(request(target, sender).header("X-Receipt-Hash", "a".repeat(64))
+                .header("X-Recipient-Identity-Key", FIXTURE_IDENTITY).PUT(body), 415);
     }
 
     @Test
@@ -216,7 +224,7 @@ class PhotoHttpTest {
             throws Exception {
         byte[] hash = MessageDigest.getInstance("SHA-256").digest(HexFormat.of().parseHex(RECEIPT));
         return request(path + "?recipient=" + recipient, sender).header("X-Receipt-Hash", HexFormat.of().formatHex(hash))
-                .header("Content-Type", BINARY).PUT(body);
+                .header("X-Recipient-Identity-Key", FIXTURE_IDENTITY).header("Content-Type", BINARY).PUT(body);
     }
 
     private HttpRequest.Builder receipt(String path, String user, String body) {
@@ -229,11 +237,11 @@ class PhotoHttpTest {
 
     private String account() throws Exception {
         String id = UUID.randomUUID().toString();
-        accounts.save(new AccountEntity(id, id.substring(0, 12), (short) 0, 1L));
-        var keys = new KeyUpload("identity", new SignedEcPreKey(1L, "ec", "sig"),
+        var authenticated = accounts.save(new AccountEntity(id, id.substring(0, 12), (short) 0, 1L));
+        var keys = new KeyUpload(FIXTURE_IDENTITY, new SignedEcPreKey(1L, "ec", "sig"),
                 new KemPreKey(1L, "kem", "sig", true), List.of(), List.of());
         devices.save(new ProtocolDevice(id, keys));
-        when(jwt.verifyJWT(id)).thenReturn(id);
+        when(jwt.verifyAccount(id)).thenReturn(authenticated);
         return id;
     }
 

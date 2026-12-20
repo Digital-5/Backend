@@ -46,7 +46,16 @@ public final class ProtocolWire {
     public record SendEnvelope(@NotBlank @Size(max = 36) String recipientUserId,
                                @NotNull @Min(DEVICE_ID) @Max(DEVICE_ID) Integer recipientDeviceId,
                                @NotNull MessageType type,
-                               @NotBlank @Size(max = MAX_CONTENT) String content) {}
+                               @NotBlank @Size(max = MAX_CONTENT) String content,
+                               // The identity key the sender encrypted for; a mismatch means the
+                               // recipient moved to a new phone and the sender needs a new session.
+                               @NotBlank @Size(max = 44) String recipientIdentityKey) {}
+
+    public record TransferChallenge(String transferId, String nonce, long expiresAt) {}
+
+    public record TransferApproval(@NotBlank @Size(max = 36) String transferId,
+                                   @NotBlank @Size(max = 44) String newIdentityKey,
+                                   @NotBlank @Size(max = 88) String signature) {}
 
     public record AccountName(String userId, String username) {}
 

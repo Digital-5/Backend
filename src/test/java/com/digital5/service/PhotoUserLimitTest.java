@@ -15,67 +15,68 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 
 @SpringBootTest(properties = {
+        "spring.datasource.driver-class-name=org.h2.Driver", "spring.datasource.username=sa", "spring.datasource.password=",
         "spring.datasource.url=jdbc:h2:mem:photo_user_limit;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE",
         "D5_FIREBASE_PROJECT_ID=", "photo.queue.user-bytes=8"
 })
 class PhotoUserLimitTest extends PhotoQueueFixture {
     private UUID upload(String from, String to, int n) throws DigitalException {
         UUID transfer = UUID.randomUUID();
-        queue.upload(from, to, transfer, new byte[n], hash);
+        queue.upload(actor(from), to, FIXTURE_IDENTITY, transfer, new byte[n], hash);
         return transfer;
     }
 
     private String peer() throws Exception {
         String user = UUID.randomUUID().toString();
         addAccount(user, true);
-        queue.enable(user);
+        queue.enable(actor(user));
         return user;
     }
 
     @Test
     void bothDirectionsAndAllPeersShareOneBudgetButOtherAccountsRemainIndependent() throws Exception {
-        queue.enable(sender);
-        queue.enable(recipient);
+        queue.enable(actor(sender));
+        queue.enable(actor(recipient));
         String other = peer(), fresh = peer();
         UUID outgoing = upload(sender, recipient, 5);
         UUID incoming = upload(other, sender, 3); // exact cap for sender
         UUID refused = UUID.randomUUID();
-        denied(HttpStatus.TOO_MANY_REQUESTS, () -> queue.upload(sender, fresh, refused, new byte[1], hash));
+        denied(HttpStatus.TOO_MANY_REQUESTS, () -> queue.upload(actor(sender), fresh, FIXTURE_IDENTITY, refused, new byte[1], hash));
         denied(HttpStatus.TOO_MANY_REQUESTS, () -> upload(fresh, sender, 1));
-        denied(HttpStatus.NOT_FOUND, () -> queue.status(sender, refused));
-        assertEquals(queue.status(sender, outgoing), queue.upload(sender, recipient, outgoing, new byte[5], hash));
-        assertArrayEquals(new byte[3], queue.download(sender, incoming));
+        denied(HttpStatus.NOT_FOUND, () -> queue.status(actor(sender), refused));
+        assertEquals(queue.status(actor(sender), outgoing), queue.upload(actor(sender), recipient, FIXTURE_IDENTITY, outgoing, new byte[5], hash));
+        assertArrayEquals(new byte[3], queue.download(actor(sender), incoming));
         upload(recipient, other, 3); // unrelated to the full account
     }
 
     @Test
     void selfTransferCountsOnceAndAnAcknowledgmentReleasesSpaceOnlyOnce() throws Exception {
-        queue.enable(sender);
-        queue.enable(recipient);
+        queue.enable(actor(sender));
+        queue.enable(actor(recipient));
         UUID self = upload(sender, sender, 4);
         upload(sender, recipient, 4);
         denied(HttpStatus.TOO_MANY_REQUESTS, () -> upload(sender, sender, 1));
-        denied(HttpStatus.BAD_REQUEST, () -> queue.acknowledge(sender, self, "not-a-proof"));
+        denied(HttpStatus.BAD_REQUEST, () -> queue.acknowledge(actor(sender), self, "not-a-proof"));
         denied(HttpStatus.TOO_MANY_REQUESTS, () -> upload(recipient, sender, 1));
-        queue.acknowledge(sender, self, receipt);
+        queue.acknowledge(actor(sender), self, receipt);
         upload(recipient, sender, 4);
-        queue.acknowledge(sender, self, receipt);
-        assertEquals("DELIVERED", queue.upload(sender, sender, self, new byte[4], hash).state());
+        queue.acknowledge(actor(sender), self, receipt);
+        assertEquals("DELIVERED", queue.upload(actor(sender), sender, FIXTURE_IDENTITY, self, new byte[4], hash).state());
         denied(HttpStatus.TOO_MANY_REQUESTS, () -> upload(sender, sender, 1));
     }
 
     @Test
     void expiryReleasesBothAccountsAndALateReceiptCannotFreeOtherTransfers() throws Exception {
-        queue.enable(sender);
-        queue.enable(recipient);
+        queue.enable(actor(sender));
+        queue.enable(actor(recipient));
         UUID first = upload(sender, recipient, 8);
         denied(HttpStatus.TOO_MANY_REQUESTS, () -> upload(recipient, sender, 1));
         jdbc.update("UPDATE photo_transfer SET expires_at = 1 WHERE transfer_id = ?", first);
         UUID next = upload(recipient, sender, 8);
-        assertEquals("EXPIRED", queue.upload(sender, recipient, first, new byte[8], hash).state());
-        queue.acknowledge(recipient, first, receipt);
+        assertEquals("EXPIRED", queue.upload(actor(sender), recipient, FIXTURE_IDENTITY, first, new byte[8], hash).state());
+        queue.acknowledge(actor(recipient), first, receipt);
         denied(HttpStatus.TOO_MANY_REQUESTS, () -> upload(sender, peer(), 1));
-        assertArrayEquals(new byte[8], queue.download(sender, next));
+        assertArrayEquals(new byte[8], queue.download(actor(sender), next));
     }
 
     @Test

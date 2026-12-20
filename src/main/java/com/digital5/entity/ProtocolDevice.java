@@ -29,6 +29,8 @@ public class ProtocolDevice {
     private Long consumedKemId;
     @Column(length = 512, unique = true)
     private String pushToken;
+    @Column(nullable = false)
+    private boolean photoEnabled;
 
     public ProtocolDevice(String userId, KeyUpload upload) {
         this.userId = userId;
@@ -43,6 +45,16 @@ public class ProtocolDevice {
         kemKeyId = upload.kemPreKey().id();
         kemKey = upload.kemPreKey().publicKey();
         kemKeySignature = upload.kemPreKey().signature();
+    }
+
+    /** Replaces every key of this device with a new phone's keys and forgets per-phone state. */
+    public void replace(KeyUpload upload) {
+        identityKey = upload.identityKey();
+        updateKeys(upload);
+        consumedEcId = null;
+        consumedKemId = null;
+        pushToken = null;
+        photoEnabled = false;
     }
 
     public SignedEcPreKey signedPreKey() {

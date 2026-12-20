@@ -27,6 +27,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
+import static com.digital5.service.PhotoQueueFixture.FIXTURE_IDENTITY;
+import static com.digital5.service.PhotoQueueFixture.actor;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -84,10 +86,10 @@ class PhotoPostgresCapacityTest {
                 var loser = winner == a ? b : a;
                 old.assertQueued(queue, before);
                 assertEquals(HttpStatus.NOT_FOUND, assertThrows(DigitalException.class,
-                        () -> queue.status(loser.sender, loser.id)).getStatusCode());
+                        () -> queue.status(actor(loser.sender), loser.id)).getStatusCode());
 
                 // The refused transaction must not have leaked a reservation or an unusable transfer ID.
-                queue.acknowledge(winner.recipient, winner.id, PROOF);
+                queue.acknowledge(actor(winner.recipient), winner.id, PROOF);
                 loser.assertQueued(queue, loser.upload(queue));
                 old.assertQueued(queue, before);
             }
@@ -111,12 +113,12 @@ class PhotoPostgresCapacityTest {
                 var winner = race(db, queue, incoming, outgoing, HttpStatus.TOO_MANY_REQUESTS);
                 var loser = winner == incoming ? outgoing : incoming;
                 assertEquals(HttpStatus.NOT_FOUND, assertThrows(DigitalException.class,
-                        () -> queue.status(loser.sender, loser.id)).getStatusCode());
+                        () -> queue.status(actor(loser.sender), loser.id)).getStatusCode());
                 assertAccountFull(queue, from, hub);
                 assertAccountFull(queue, hub, to);
                 unrelated.assertQueued(queue, unrelated.upload(queue));
                 prior.assertQueued(queue, before);
-                queue.acknowledge(winner.recipient, winner.id, PROOF);
+                queue.acknowledge(actor(winner.recipient), winner.id, PROOF);
                 loser.assertQueued(queue, loser.upload(queue));
             }
         }
@@ -148,11 +150,89 @@ class PhotoPostgresCapacityTest {
                 incoming.assertQueued(queue, prior);
                 assertEquals(original, self.upload(queue));
                 assertAccountFull(queue, hub, other);
-                queue.acknowledge(hub, self.id, PROOF);
-                queue.acknowledge(hub, self.id, PROOF);
+                queue.acknowledge(actor(hub), self.id, PROOF);
+                queue.acknowledge(actor(hub), self.id, PROOF);
                 replacement.assertQueued(queue, replacement.upload(queue));
                 assertAccountFull(queue, other, hub); // Duplicate acknowledgment did not release 6 bytes.
                 incoming.assertQueued(queue, prior);
+            }
+        }
+    }
+
+    @Test
+    void uploadsWaitingOnEitherAccountObserveTheCommittedTransferLock() throws Exception {
+        String moving = user(), peer = user();
+        var incoming = new Transfer(peer, moving, UUID.randomUUID(), new byte[]{1});
+        var outgoing = new Transfer(moving, peer, UUID.randomUUID(), new byte[]{2});
+        try (var db = new Cluster(tmp)) {
+            db.start();
+            Flyway.configure().dataSource(db.dataSource()).load().migrate();
+            try (var ctx = serviceContext(db); var workers = Executors.newFixedThreadPool(2)) {
+                var queue = ctx.getBean(PhotoQueueService.class);
+                var jdbc = ctx.getBean(JdbcTemplate.class);
+                register(ctx, moving, peer);
+                Future<?> first, second;
+                try (Connection challenge = db.dataSource().getConnection()) {
+                    challenge.setAutoCommit(false);
+                    try (var lock = challenge.prepareStatement("SELECT uuid FROM account WHERE uuid = ? FOR UPDATE")) {
+                        lock.setString(1, moving);
+                        lock.executeQuery().close();
+                    }
+                    first = workers.submit(() -> incoming.attempt(queue, HttpStatus.LOCKED));
+                    second = workers.submit(() -> outgoing.attempt(queue, HttpStatus.LOCKED));
+                    awaitBlocked(jdbc, 2);
+                    try (var insert = challenge.prepareStatement("""
+                            INSERT INTO account_transfer (user_id, transfer_id, nonce, expires_at) VALUES (?, ?, 'fixture', ?)
+                            """)) {
+                        insert.setString(1, moving);
+                        insert.setString(2, UUID.randomUUID().toString());
+                        insert.setLong(3, System.currentTimeMillis() + 60_000);
+                        insert.executeUpdate();
+                    }
+                    challenge.commit();
+                }
+                assertNull(first.get(10, TimeUnit.SECONDS));
+                assertNull(second.get(10, TimeUnit.SECONDS));
+                assertEquals(0L, jdbc.queryForObject("SELECT pending_bytes FROM photo_queue_usage WHERE id = 1", Long.class));
+                assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM photo_transfer", Integer.class));
+                jdbc.update("DELETE FROM account_transfer WHERE user_id = ?", moving);
+                incoming.assertQueued(queue, incoming.upload(queue));
+                outgoing.assertQueued(queue, outgoing.upload(queue));
+            }
+        }
+    }
+
+    @Test
+    void uploaderWaitingForRecipientLockComparesThePinAfterTheMoveCommits() throws Exception {
+        var photo = transfer(new byte[]{42});
+        try (var db = new Cluster(tmp)) {
+            db.start();
+            Flyway.configure().dataSource(db.dataSource()).load().migrate();
+            try (var ctx = serviceContext(db); var worker = Executors.newSingleThreadExecutor()) {
+                var queue = ctx.getBean(PhotoQueueService.class);
+                var jdbc = ctx.getBean(JdbcTemplate.class);
+                register(ctx, photo.sender, photo.recipient);
+                Future<DigitalException> result;
+                try (Connection move = db.dataSource().getConnection()) {
+                    move.setAutoCommit(false);
+                    // Hold the same account row as completion. Leave opt-in true to isolate the pin check.
+                    try (var account = move.prepareStatement("UPDATE account SET photo_generation = photo_generation + 1 WHERE uuid = ?");
+                         var device = move.prepareStatement("UPDATE protocol_device SET identity_key = ? WHERE user_id = ?")) {
+                        account.setString(1, photo.recipient);
+                        assertEquals(1, account.executeUpdate());
+                        device.setString(1, "BQ" + "A".repeat(41) + "E");
+                        device.setString(2, photo.recipient);
+                        assertEquals(1, device.executeUpdate());
+                    }
+                    result = worker.submit(() -> assertThrows(DigitalException.class, () -> photo.upload(queue)));
+                    awaitBlocked(jdbc, 1);
+                    move.commit();
+                }
+                var denied = result.get(10, TimeUnit.SECONDS);
+                assertEquals(HttpStatus.CONFLICT, denied.getStatusCode());
+                assertEquals("IDENTITY_CHANGED", denied.getCode());
+                assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM photo_transfer", Integer.class));
+                assertEquals(0L, jdbc.queryForObject("SELECT pending_bytes FROM photo_queue_usage WHERE id = 1", Long.class));
             }
         }
     }
@@ -173,7 +253,7 @@ class PhotoPostgresCapacityTest {
                 lock.execute("LOCK TABLE photo_transfer IN SHARE MODE");
                 first = pool.submit(() -> a.attempt(queue, refusal));
                 second = pool.submit(() -> b.attempt(queue, refusal));
-                awaitBothBlocked(new JdbcTemplate(db.dataSource()));
+                awaitBlocked(new JdbcTemplate(db.dataSource()), 2);
             }
             var acceptedA = first.get(10, TimeUnit.SECONDS);
             var acceptedB = second.get(10, TimeUnit.SECONDS);
@@ -185,18 +265,18 @@ class PhotoPostgresCapacityTest {
         }
     }
 
-    private static void awaitBothBlocked(JdbcTemplate jdbc) throws InterruptedException {
+    private static void awaitBlocked(JdbcTemplate jdbc, int workers) throws InterruptedException {
         long until = System.nanoTime() + Duration.ofSeconds(8).toNanos();
         do {
-            // Only the two independent service sessions can be waiting in this private database.
+            // Only the independent service sessions can be waiting in this private database.
             int waiting = jdbc.queryForObject("""
                     SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
                     AND backend_type = 'client backend' AND cardinality(pg_blocking_pids(pid)) > 0
                     """, Integer.class);
-            if (waiting == 2) return;
+            if (waiting == workers) return;
             Thread.sleep(10);
         } while (System.nanoTime() < until);
-        fail("Both upload transactions did not reach database lock contention");
+        fail("Expected upload transactions did not reach database lock contention");
     }
 
     private static Transfer transfer(byte[] bytes) {
@@ -205,7 +285,7 @@ class PhotoPostgresCapacityTest {
 
     private record Transfer(String sender, String recipient, UUID id, byte[] bytes) {
         PhotoQueueService.Status upload(PhotoQueueService queue) throws DigitalException {
-            return queue.upload(sender, recipient, id, bytes, HASH);
+            return queue.upload(actor(sender), recipient, FIXTURE_IDENTITY, id, bytes, HASH);
         }
 
         PhotoQueueService.Status attempt(PhotoQueueService queue, HttpStatus expectedRefusal) {
@@ -219,8 +299,8 @@ class PhotoPostgresCapacityTest {
 
         void assertQueued(PhotoQueueService queue, PhotoQueueService.Status accepted) throws DigitalException {
             assertEquals("QUEUED", accepted.state());
-            assertEquals(accepted, queue.status(sender, id));
-            assertArrayEquals(bytes, queue.download(recipient, id));
+            assertEquals(accepted, queue.status(actor(sender), id));
+            assertArrayEquals(bytes, queue.download(actor(recipient), id));
         }
     }
 
@@ -233,9 +313,9 @@ class PhotoPostgresCapacityTest {
             jdbc.update("""
                     INSERT INTO protocol_device (user_id, identity_key, signed_key_id, signed_key,
                         signed_key_signature, kem_key_id, kem_key, kem_key_signature)
-                    VALUES (?, 'identity', 1, 'signed', 'signature', 1, 'kem', 'signature')
-                    """, user);
-            ctx.getBean(PhotoQueueService.class).enable(user);
+                    VALUES (?, ?, 1, 'signed', 'signature', 1, 'kem', 'signature')
+                    """, user, FIXTURE_IDENTITY);
+            ctx.getBean(PhotoQueueService.class).enable(actor(user));
         }
     }
 
@@ -252,7 +332,7 @@ class PhotoPostgresCapacityTest {
         var ctx = new AnnotationConfigApplicationContext();
         TestPropertySourceUtils.addInlinedPropertiesToEnvironment(ctx, properties);
         ctx.registerBean(DataSource.class, db::dataSource);
-        ctx.register(JdbcConfig.class, PhotoQueueService.class);
+        ctx.register(JdbcConfig.class, TransferLock.class, PhotoQueueService.class);
         ctx.refresh();
         return ctx;
     }

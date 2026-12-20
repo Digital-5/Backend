@@ -13,15 +13,25 @@ class PhotoQueueMigrationTest {
         try (var db = new SingleConnectionDataSource(
                 "jdbc:h2:mem:photo_upgrade;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE", true)) {
             var jdbc = new JdbcTemplate(db);
-            Flyway.configure().dataSource(db).target("4").load().migrate();
+            Flyway.configure().dataSource(db).target("5").load().migrate();
             String insertDevice = """
                     INSERT INTO protocol_device (user_id, identity_key, signed_key_id, signed_key,
                         signed_key_signature, kem_key_id, kem_key, kem_key_signature)
                     VALUES (?, 'identity', 1, 'signed', 'sig', 1, 'kem', 'sig')
                     """;
             jdbc.update(insertDevice, "old");
+            jdbc.update("INSERT INTO account (uuid, username, status, created_at) VALUES ('old', 'old', 0, 1)");
+            jdbc.update("""
+                    INSERT INTO account_transfer (user_id, transfer_id, nonce, new_identity_key, expires_at)
+                    VALUES ('old', 'transfer', 'nonce', 'approved', 1234)
+                    """);
             Flyway.configure().dataSource(db).load().migrate();
             jdbc.update(insertDevice, "new");
+            assertEquals(0L, jdbc.queryForObject("SELECT photo_generation FROM account WHERE uuid = 'old'", Long.class));
+            assertEquals("approved", jdbc.queryForObject("""
+                    SELECT new_identity_key FROM account_transfer
+                    WHERE user_id = 'old' AND transfer_id = 'transfer' AND nonce = 'nonce' AND expires_at = 1234
+                    """, String.class));
             assertEquals(2, jdbc.queryForObject(
                     "SELECT COUNT(*) FROM protocol_device WHERE photo_enabled = FALSE", Integer.class));
         }

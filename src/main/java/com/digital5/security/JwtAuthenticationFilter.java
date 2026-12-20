@@ -4,7 +4,6 @@ import com.digital5.data.ErrorResponse;
 import com.digital5.entity.AccountEntity;
 import com.digital5.exception.DigitalException;
 import com.digital5.logger.Logger;
-import com.digital5.service.AccountService;
 import com.digital5.service.JWTService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -29,11 +28,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private static final String BEARER_PREFIX = "Bearer ";
 
     private final JWTService jwtService;
-    private final AccountService accountService;
 
-    public JwtAuthenticationFilter(JWTService jwtService, AccountService accountService) {
+    public JwtAuthenticationFilter(JWTService jwtService) {
         this.jwtService = jwtService;
-        this.accountService = accountService;
     }
 
     @Override
@@ -47,9 +44,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         if (authHeader != null && authHeader.startsWith(BEARER_PREFIX)) {
             String token = authHeader.substring(BEARER_PREFIX.length()).trim();
 
-            String uuid;
+            AccountEntity account;
             try {
-                uuid = jwtService.verifyJWT(token);
+                account = jwtService.verifyAccount(token);
             } catch (DigitalException e) {
                 Logger.logBackendException(e);
                 ErrorResponse errorResponse = new ErrorResponse(e.getStatusCode(), e.getMessage());
@@ -59,18 +56,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 return;
             }
 
-            if (uuid == null) {
-                response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-                response.setContentType("application/json");
-                response.getWriter().write("{\"error\":\"Authentication failed\"}");
-                return;
-            }
-
-            AccountEntity account = accountService.getUserFromUUID(uuid);
             if (account == null) {
                 response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
                 response.setContentType("application/json");
-                response.getWriter().write("{\"error\":\"Account not found\"}");
+                response.getWriter().write("{\"error\":\"Authentication failed\"}");
                 return;
             }
 

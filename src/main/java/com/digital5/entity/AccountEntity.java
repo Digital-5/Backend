@@ -36,6 +36,13 @@ public class AccountEntity {
         this.createdAt = createdAt;
     }
 
+    @Column(nullable = false)
+    private long photoGeneration;
+
+    public void advancePhotoGeneration() {
+        photoGeneration = Math.incrementExact(photoGeneration);
+    }
+
     public void resetBundleWindow(long window) {
         if (bundleWindow != window) {
             bundleWindow = window;

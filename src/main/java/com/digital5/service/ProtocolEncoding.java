@@ -3,6 +3,7 @@ package com.digital5.service;
 import com.digital5.exception.DigitalException;
 import org.springframework.http.HttpStatus;
 
+import java.util.Arrays;
 import java.util.Base64;
 
 final class ProtocolEncoding {
@@ -28,6 +29,15 @@ final class ProtocolEncoding {
             throw invalid(field);
         }
         return bytes;
+    }
+
+    /** Caller holds the recipient account lock; only compare against that device's stored key. */
+    static void requireRecipientIdentity(String expectedKey, String storedKey) throws DigitalException {
+        byte[] expected = decode(expectedKey, 33, 5, "recipientIdentityKey");
+        if (!Arrays.equals(expected, decode(storedKey, "recipient identity"))) {
+            throw new DigitalException(HttpStatus.CONFLICT, ProtocolMessageService.IDENTITY_CHANGED,
+                    "The recipient moved to a new phone. Start a new session.");
+        }
     }
 
     static DigitalException invalid(String field) {

@@ -70,44 +70,48 @@ class JWTServiceTest {
     // --- Tests ---
 
     @Test
-    void verifyJWT_validToken_returnsUuid() throws Exception {
+    void validTokenReturnsAuthenticatedAccount() throws Exception {
         mockAccountExists();
         mockSignatureValid();
 
         String token = buildJwt(validHeader(), validPayload(), "aabbccdd");
-        String result = jwtService.verifyJWT(token);
+        AccountEntity result = jwtService.verifyAccount(token);
 
-        assertEquals(TEST_UUID, result);
+        assertEquals(TEST_UUID, result.getUuid());
+        var order = org.mockito.Mockito.inOrder(accountService, publicKeyService);
+        order.verify(accountService).getUserFromUUID(TEST_UUID);
+        order.verify(publicKeyService).verifySignature(eq(TEST_UUID), anyString(), anyString());
+        order.verifyNoMoreInteractions();
     }
 
     @Test
     void verifyJWT_null_throwsException() {
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(null));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(null));
     }
 
     @Test
     void verifyJWT_empty_throwsException() {
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(""));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(""));
     }
 
     @Test
     void verifyJWT_wrongPartCount_throwsException() {
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT("only.two"));
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT("a.b.c.d"));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount("only.two"));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount("a.b.c.d"));
     }
 
     @Test
     void verifyJWT_wrongAlgorithm_throwsException() {
         String header = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}";
         String token = buildJwt(header, validPayload(), "sig");
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 
     @Test
     void verifyJWT_wrongType_throwsException() {
         String header = "{\"alg\":\"XEdDSA\",\"typ\":\"JWS\"}";
         String token = buildJwt(header, validPayload(), "sig");
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 
     @Test
@@ -115,7 +119,7 @@ class JWTServiceTest {
         long now = Instant.now().getEpochSecond();
         String payload = "{\"iat\":" + now + ",\"exp\":" + (now + 600) + "}";
         String token = buildJwt(validHeader(), payload, "sig");
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 
     @Test
@@ -124,7 +128,7 @@ class JWTServiceTest {
         when(accountService.getUserFromUUID(TEST_UUID)).thenReturn(null);
 
         String token = buildJwt(validHeader(), validPayload(), "sig");
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 
     @Test
@@ -137,7 +141,7 @@ class JWTServiceTest {
         String payload = "{\"sub\":\"" + TEST_UUID + "\",\"iat\":" + past + ",\"exp\":" + expired + "}";
 
         String token = buildJwt(validHeader(), payload, "sig");
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 
     @Test
@@ -151,7 +155,7 @@ class JWTServiceTest {
         String payload = "{\"sub\":\"" + TEST_UUID + "\",\"iat\":" + future + ",\"exp\":" + exp + "}";
 
         String token = buildJwt(validHeader(), payload, "sig");
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 
     @Test
@@ -165,7 +169,7 @@ class JWTServiceTest {
         String payload = "{\"sub\":\"" + TEST_UUID + "\",\"iat\":" + now + ",\"exp\":" + exp + "}";
 
         String token = buildJwt(validHeader(), payload, "sig");
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 
     @Test
@@ -174,7 +178,7 @@ class JWTServiceTest {
                 .thenReturn(false);
 
         String token = buildJwt(validHeader(), validPayload(), "badsig");
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 
     @Test
@@ -183,7 +187,7 @@ class JWTServiceTest {
                 Base64.getUrlEncoder().withoutPadding()
                         .encodeToString(validPayload().getBytes(StandardCharsets.UTF_8)) +
                 ".sig";
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 
     @Test
@@ -195,7 +199,7 @@ class JWTServiceTest {
         String payload = "{\"sub\":\"" + TEST_UUID + "\",\"exp\":" + exp + "}";
 
         String token = buildJwt(validHeader(), payload, "sig");
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 
     @Test
@@ -207,7 +211,7 @@ class JWTServiceTest {
         String payload = "{\"sub\":\"" + TEST_UUID + "\",\"iat\":" + now + "}";
 
         String token = buildJwt(validHeader(), payload, "sig");
-        assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
+        assertThrows(DigitalException.class, () -> jwtService.verifyAccount(token));
     }
 }
 

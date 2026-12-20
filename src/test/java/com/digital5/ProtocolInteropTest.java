@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "server.address=127.0.0.1", "D5_FIREBASE_PROJECT_ID=",
+        "spring.datasource.driver-class-name=org.h2.Driver",
         "spring.datasource.url=" + ProtocolInteropTest.H2, "spring.datasource.username=sa", "spring.datasource.password="
 })
 @EnabledIfEnvironmentVariable(named = "SIGNAL_LIB_DIR", matches = ".+")
