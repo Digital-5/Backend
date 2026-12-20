@@ -11,6 +11,7 @@ import org.springframework.security.web.FilterChainProxy;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.event.ApplicationEvents;
 import org.springframework.test.context.event.RecordApplicationEvents;
+import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -30,7 +31,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest(properties = {
-        "spring.datasource.url=jdbc:h2:mem:delivery_grant_http;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE",
+        "spring.datasource.url=${delivery.test.database:jdbc:h2:mem:delivery_grant_http;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE}",
         "D5_FIREBASE_PROJECT_ID="
 })
 @RecordApplicationEvents
@@ -105,6 +106,37 @@ class DeliveryGrantHttpTest extends PhotoQueueFixture {
         mvc.perform(as(recipient, delete("/messages/{id}", accepted.path("id").asLong())))
                 .andExpect(status().isNoContent());
         expectPending(recipient, List.of());
+    }
+
+    @Test
+    void pendingInitialVerifiesCurrentSenderWithoutAReverseGrantOrSpendingPrekeys() throws Exception {
+        optIn(sender);
+        optIn(recipient);
+        change(recipient, sender, true);
+        var accepted = mvc.perform(send(sender, envelope(recipient, MessageType.INITIAL))).andExpect(status().isCreated()).andReturn();
+        String message = "/messages/" + json.readTree(accepted.getResponse().getContentAsByteArray()).get("id").asLong();
+        String identity = message + "/sender-identity";
+        change(recipient, sender, false);
+        String bundle = "/keys/" + sender + "/1/bundle";
+        mvc.perform(as(recipient, get(bundle))).andExpect(status().isForbidden());
+        mvc.perform(as(recipient, post("/account/transfer/challenge"))).andExpect(status().isOk());
+        mvc.perform(as(recipient, get(bundle))).andExpect(status().isLocked());
+        for (String kind : List.of("EC", "KEM")) {
+            jdbc.update("INSERT INTO protocol_one_time_key (user_id, kind, key_id, public_key, signature) VALUES (?, ?, 2, 'key', 'sig')", sender, kind);
+        }
+        mvc.perform(get(identity)).andExpect(status().isForbidden());
+        mvc.perform(as(sender, get(identity))).andExpect(status().isNotFound()); // Not the recipient.
+        mvc.perform(as(recipient, get(identity))).andExpect(status().isOk())
+                .andExpect(content().json("{\"identityKey\":\"" + IDENTITY + "\"}", JsonCompareMode.STRICT));
+        // A second change since enqueue must not attest to the superseded key.
+        String replacement = IDENTITY.substring(0, 43) + "B";
+        jdbc.update("UPDATE protocol_device SET identity_key = ? WHERE user_id = ?", replacement, sender);
+        mvc.perform(as(recipient, get(identity))).andExpect(status().isOk())
+                .andExpect(content().json("{\"identityKey\":\"" + replacement + "\"}"));
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM protocol_one_time_key WHERE user_id = ?", Integer.class, sender));
+        assertEquals(0, jdbc.queryForObject("SELECT issued_bundles FROM account WHERE uuid = ?", Integer.class, sender));
+        mvc.perform(as(recipient, delete(message))).andExpect(status().isNoContent());
+        mvc.perform(as(recipient, get(identity))).andExpect(status().isNotFound());
     }
 
     @Test
@@ -222,7 +254,9 @@ class DeliveryGrantHttpTest extends PhotoQueueFixture {
         var row = json.readTree(accepted.getResponse().getContentAsByteArray());
         String ack = "/messages/" + row.path("id").asLong();
         mvc.perform(as(recipient, get("/messages"))).andExpect(status().isForbidden());
+        mvc.perform(as(recipient, get(ack + "/sender-identity"))).andExpect(status().isForbidden());
         mvc.perform(as(recipient, delete(ack))).andExpect(status().isForbidden());
+        mvc.perform(as("replacement", get(ack + "/sender-identity"))).andExpect(status().isNotFound()); // RATCHET
         expectPending("replacement", List.of(row));
         mvc.perform(as("replacement", delete(ack))).andExpect(status().isNoContent());
     }

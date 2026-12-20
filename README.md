@@ -79,6 +79,11 @@ Only device `1` is supported. The JWT binds the sender and inbox to the caller.
   envelopes (default 128) and `text.queue.recipient-bytes` stored base64 content bytes
   (default 4 MiB). New enqueues exceeding either limit return HTTP 429 `INBOX_FULL`;
   accepted envelopes are not expired or evicted, even when a limit is lowered.
+- `GET /messages/{id}/sender-identity` returns only `{"identityKey":"…"}` with
+  `Cache-Control: no-store` for the caller’s own pending `INITIAL`. Compare this **current**
+  key with the incoming identity before accepting a new pin. This read needs no reverse grant,
+  consumes no prekeys, and grants no permission to send. Other recipients’ envelopes,
+  `RATCHET` envelopes and acknowledged IDs return 404.
 
 The legacy `POST /messages/send` and `POST /messages/get` still return HTTP 501.
 

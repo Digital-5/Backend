@@ -55,10 +55,10 @@ async function register(n) {
 }
 async function smoke() {
     phase = 'accounts';
-    const a = await register(0), b = await register(2); assert.notEqual(a.id, b.id);
+    const a = await register(1), b = await register(2); assert.notEqual(a.id, b.id);
     const get = async (p, u) => (await req('GET', p, u)).json();
     const list = async p => { const rows = await get(p, b); assert(Array.isArray(rows)); return rows; };
-    const count = async n => { const c = await get('/keys/count', b); assert(c.oneTimePreKeys === n && c.oneTimeKemPreKeys === n); };
+    const count = async (n, user = b) => { const c = await get('/keys/count', user); assert(c.oneTimePreKeys === n && c.oneTimeKemPreKeys === n); };
     const settings = '/delivery-grants/settings', requests = '/delivery-requests', grant = `/delivery-grants/${a.id}`;
     const bundlePath = `/keys/${b.id}/1/bundle`, mail = '/messages';
     const post = (item, status) => req('POST', mail, a, status, item);
@@ -72,6 +72,7 @@ async function smoke() {
     const caps = await get('/messages/capabilities', a); assert(caps && typeof caps === 'object' && !Array.isArray(caps));
     assert.equal((await get(settings, b)).protectedInbox, false);
     await req('PUT', settings, b, 200, {body: '{"protectedInbox":true}'});
+    await req('PUT', settings, a, 200, {body: '{"protectedInbox":true}'}); // No reverse grant.
     await req('PUT', settings, b, 400, {body: '{"protectedInbox":false}'});
     assert.equal((await get(settings, b)).protectedInbox, true);
 
@@ -91,8 +92,18 @@ async function smoke() {
     phase = 'enqueue-ack';
     const init = await lib.pqxdhInitiate(a.identity, bundle, first), saved = prepared(b, init.initialMessage);
     await (await post(saved, 201)).arrayBuffer(); // Ignore the first reply; derive the original ID from Bob's inbox.
-    const original = await one(saved), session = await openFirst(b, original.content);
+    const original = await one(saved);
+    const identityPath = `${mail}/${original.id}/sender-identity`;
+    const reverseBundle = `/keys/${a.id}/1/bundle`;
+    await req('GET', reverseBundle, b, 403); await count(1, a);
+    await req('GET', identityPath, a, 404);
+    const identity = await req('GET', identityPath, b);
+    assert.match(identity.headers.get('cache-control') ?? '', /\bno-store\b/);
+    assert.deepEqual(await identity.json(), {identityKey: a.upload.identityKey});
+    await req('GET', reverseBundle, b, 403); await count(1, a);
+    const session = await openFirst(b, original.content);
     await req('DELETE', `${mail}/${original.id}`, b, 204); assert.equal((await list(mail)).length, 0);
+    await req('GET', identityPath, b, 404);
 
     phase = 'authorized-replay';
     const replay = await (await post(saved, [200, 201])).json();
@@ -110,6 +121,10 @@ async function smoke() {
 
     phase = 'drain-after-revoke';
     const remaining = await one(queued); assert.notEqual(remaining.id, original.id); assert.equal(remaining.id, accepted.id);
+    // Without a reply the real library still wraps this follow-up as INITIAL.
+    assert.equal(remaining.type, 'INITIAL');
+    assert.deepEqual(await get(`${mail}/${remaining.id}/sender-identity`, b), {identityKey: a.upload.identityKey});
+    await req('GET', reverseBundle, b, 403); await count(1, a);
     await openSecond(session, remaining.content);
     await req('DELETE', `${mail}/${remaining.id}`, b, 204); assert.equal((await list(mail)).length, 0);
 }

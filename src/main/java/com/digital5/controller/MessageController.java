@@ -3,6 +3,7 @@ package com.digital5.controller;
 import com.digital5.data.models.SendMessageModel;
 import com.digital5.data.models.ProtocolWire.Envelope;
 import com.digital5.data.models.ProtocolWire.SendEnvelope;
+import com.digital5.data.models.ProtocolWire.SenderIdentity;
 import com.digital5.entity.AccountEntity;
 import com.digital5.exception.DigitalException;
 import com.digital5.service.ProtocolMessageService;
@@ -43,6 +44,12 @@ public class MessageController {
     @GetMapping
     public ResponseEntity<List<Envelope>> pending(@AuthenticationPrincipal AccountEntity account) throws DigitalException {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(messages.pending(account));
+    }
+
+    @GetMapping("/{id}/sender-identity")
+    public ResponseEntity<SenderIdentity> senderIdentity(@AuthenticationPrincipal AccountEntity recipient, @PathVariable long id)
+            throws DigitalException {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(messages.senderIdentity(recipient, id));
     }
 
     @DeleteMapping("/{id}")

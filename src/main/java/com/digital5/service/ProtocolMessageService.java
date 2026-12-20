@@ -3,6 +3,7 @@ package com.digital5.service;
 import com.digital5.data.models.ProtocolWire.Envelope;
 import com.digital5.data.models.ProtocolWire.MessageType;
 import com.digital5.data.models.ProtocolWire.SendEnvelope;
+import com.digital5.data.models.ProtocolWire.SenderIdentity;
 import com.digital5.entity.AccountEntity;
 import com.digital5.entity.ProtocolDevice;
 import com.digital5.entity.ProtocolEnvelope;
@@ -97,6 +98,19 @@ public class ProtocolMessageService {
         accounts.findAllById(pending.stream().map(ProtocolEnvelope::getSenderUserId).distinct().toList())
                 .forEach(account -> usernames.put(account.getUuid(), account.getUsername()));
         return pending.stream().map(envelope -> envelope.toWire(usernames.get(envelope.getSenderUserId()))).toList();
+    }
+
+    @Transactional
+    public SenderIdentity senderIdentity(AccountEntity recipient, long id) throws DigitalException {
+        DeliveryGrantService.lockCurrentInbox(jdbc, recipient);
+        // The inbox lock serializes with ACK and recipient replacement. Read the current committed
+        // sender key and envelope binding in one statement, not the identity at admission time.
+        var keys = jdbc.queryForList("""
+                SELECT d.identity_key FROM protocol_envelope e JOIN protocol_device d ON d.user_id = e.sender_user_id
+                WHERE e.recipient_user_id = ? AND e.id = ? AND e.type = 'INITIAL'
+                """, String.class, recipient.getUuid(), id);
+        if (keys.isEmpty()) throw new DigitalException(HttpStatus.NOT_FOUND, "Envelope not found.");
+        return new SenderIdentity(keys.getFirst());
     }
 
     @Transactional

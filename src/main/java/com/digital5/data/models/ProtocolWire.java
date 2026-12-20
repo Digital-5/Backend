@@ -37,6 +37,7 @@ public final class ProtocolWire {
     public record OneTimeUpload(@Size(max = 100) List<@NotNull @Valid EcPreKey> oneTimePreKeys,
                                 @Size(max = 100) List<@NotNull @Valid SignedKemPreKey> oneTimeKemPreKeys) {}
 
+    public record SenderIdentity(String identityKey) {}
     public record Counts(long oneTimePreKeys, long oneTimeKemPreKeys) {}
     public record Bundle(String identityKey, SignedEcPreKey signedPreKey, KemPreKey kemPreKey,
                          EcPreKey oneTimePreKey) {}

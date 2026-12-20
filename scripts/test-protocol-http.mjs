@@ -165,6 +165,8 @@ await expectDenied(bob, alice, replied.message); // A grant does not authorize r
 await permit(alice, bob);
 await send(bob, alice, replied.message);
 const [receivedReply] = await pending(alice);
+assert.equal(receivedReply.type, 'RATCHET');
+await request(`/messages/${receivedReply.id}/sender-identity`, {user: alice, status: 404});
 const reply = await decrypt(deserializeSession(serializeSession(initial.session)), deserializeMessage(receivedReply.content));
 assert.equal(strings(reply.plaintext), 'hello Alice');
 await ack(alice, receivedReply.id);
