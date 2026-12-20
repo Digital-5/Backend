@@ -26,9 +26,9 @@ import java.util.Base64;
 @Service
 public class JWTService {
 
-    private static final long JWT_MAX_AGE = 1;
+    private static final long JWT_MAX_AGE = 15;
     private static final long CLOCK_SKEW_SECONDS = 60;
-    private static final ChronoUnit JWT_MAX_AGE_UNIT = ChronoUnit.DAYS;
+    private static final ChronoUnit JWT_MAX_AGE_UNIT = ChronoUnit.MINUTES;
     private static final String EXPECTED_ALGORITHM = "XEdDSA";
     private static final String EXPECTED_TYPE = "JWT";
 
