@@ -34,9 +34,10 @@ public class PhotoController {
 
     @PutMapping("/capability")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void enable(@AuthenticationPrincipal AccountEntity account, HttpServletRequest request)
-            throws IOException, DigitalException {
-        if (request.getInputStream().read() != -1) throw badRequest("Expected an empty body.");
+    public void enable(@AuthenticationPrincipal AccountEntity account) throws DigitalException {
+        // Any body is ignored: this takes no input and only ever enables the caller's own device.
+        // Android's expo/fetch sends a body-less PUT as a single 0x00 byte, which used to be
+        // rejected here, so no device could ever enable photos.
         photos.enable(account);
     }
 
