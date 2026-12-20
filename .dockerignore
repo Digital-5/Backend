@@ -5,3 +5,4 @@
 !src/main/resources/db/migration/**/*.sql
 !src/test/java/**/*.java
 !src/test/resources/application.properties
+!src/test/resources/group-vectors.json

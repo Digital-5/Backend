@@ -30,4 +30,19 @@ class ProtocolInteropTest {
             }
         }
     }
+
+    @Test
+    void threeLibraryClientsRunFullPrivateGroupLifecycleOverHttp() throws Exception {
+        Path library = Path.of(System.getenv("SIGNAL_LIB_DIR")).toAbsolutePath();
+        Process process = new ProcessBuilder("node", library.resolve(Path.of("scripts", "test-groups-backend.mjs")).toString(),
+                "http://127.0.0.1:" + port + "/api/v1").inheritIO().start();
+        try {
+            assertTrue(process.waitFor(90, TimeUnit.SECONDS), "Node private groups interop test timed out");
+            assertEquals(0, process.exitValue(), "Node private groups interop test failed");
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+            }
+        }
+    }
 }

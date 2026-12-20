@@ -82,9 +82,17 @@ public class ProtocolMessageService {
             throw invalid("content");
         }
         JsonNode version = json.path("v");
-        if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue() != 1) {
+        if (!version.isIntegralNumber() || !version.canConvertToInt()) {
             throw invalid("content version");
         }
+        switch (version.intValue()) {
+            case 1 -> validateV1Content(envelope, json, senderIdentity);
+            default -> throw invalid("content version");
+        }
+    }
+
+    private static void validateV1Content(SendEnvelope envelope, JsonNode json, String senderIdentity)
+            throws DigitalException {
         if (envelope.type() == MessageType.INITIAL) {
             if (!"initial-message".equals(json.path("type").asString(null))
                     || json.size() != (json.has("oneTimePreKeyId") ? 9 : 8)) {
@@ -105,16 +113,16 @@ public class ProtocolMessageService {
             if (ratchet.size() != 2) {
                 throw invalid("ratchet message");
             }
-            validateRatchet(ratchet);
+            validateV1Ratchet(ratchet);
         } else {
             if (!"ratchet-message".equals(json.path("type").asString(null)) || json.size() != 4) {
                 throw invalid("ratchet message");
             }
-            validateRatchet(json);
+            validateV1Ratchet(json);
         }
     }
 
-    private static void validateRatchet(JsonNode json) throws DigitalException {
+    private static void validateV1Ratchet(JsonNode json) throws DigitalException {
         decode(text(json, "header"), 82, -1, "header");
         if (decode(text(json, "ciphertext"), "ciphertext").length < 28) {
             throw invalid("ciphertext length");

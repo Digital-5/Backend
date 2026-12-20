@@ -91,6 +91,23 @@ class FlywayMigrationTest {
         }
     }
 
+    @Test
+    void privateGroupsV5MigrationCreatesTablesAndCascadeDeletesMembers() {
+        try (var dataSource = database("private_groups_v5")) {
+            Flyway.configure().dataSource(dataSource).load().migrate();
+            var jdbc = new JdbcTemplate(dataSource);
+            byte[] pk = new byte[32];
+            byte[] uidCt = new byte[64];
+            byte[] commit = new byte[128];
+            jdbc.update("INSERT INTO profile_key_commitment (user_id, version, commitment, created_at) VALUES ('u1', 'v1', ?, 1)", commit);
+            jdbc.update("INSERT INTO private_group (group_id, public_params, revision, created_at) VALUES ('g1', ?, 0, 1)", pk);
+            jdbc.update("INSERT INTO private_group_member (group_id, uid_ciphertext, profile_key_ciphertext, role) VALUES ('g1', ?, NULL, 'ADMIN')", uidCt);
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM private_group_member WHERE group_id = 'g1'", Integer.class));
+            jdbc.update("DELETE FROM private_group WHERE group_id = 'g1'");
+            assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM private_group_member WHERE group_id = 'g1'", Integer.class));
+        }
+    }
+
     private static SingleConnectionDataSource database(String name) {
         return new SingleConnectionDataSource("jdbc:h2:mem:" + name + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE", true);
     }
