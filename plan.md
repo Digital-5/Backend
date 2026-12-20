@@ -23,8 +23,7 @@ All endpoints must behave identically. No new dependencies.
 
 ## Constraints
 
-- Work on a feature branch (e.g. `refactor/native-xeddsa`), not `main`. Pushing to `main` deploys
-  to production via `.github/workflows/maven.yml`.
+- Work on a feature branch (e.g. `refactor/native-xeddsa`), not `main`.
 - Keep the public contract of `XEdDsaVerifier` unchanged:
   - Still a Spring `@Component`.
   - `public boolean verify(byte[] x25519PublicKey, byte[] message, byte[] signature) throws SignatureVerificationException`

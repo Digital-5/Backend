@@ -103,16 +103,18 @@ needed, restore the verified backup to a separate database.
 
 ## Production
 
-Every push to `main`, including a merge, automatically deploys to production
-after [CI](.github/workflows/maven.yml) passes. To retry, manually dispatch the
-workflow on `main`; CI runs again. Pull requests, tags and other branches run CI only.
+There is no automatic deployment: [CI](.github/workflows/maven.yml) only builds and
+tests. Production is deployed by hand on the server, from a checkout of the commit
+to deploy:
 
-**Before merging, pushing or dispatching this upgrade on `main` with existing
-data**, [back up and migrate an isolated restore](#upgrade-an-existing-database).
-Confirm Compose will use the verified copy. Do not deploy against an unreconciled schema.
+1. Copy `Dockerfile`, `compose.yml`, `pom.xml`, `mvnw`, `.mvn/` and `src/` into the
+   deployment directory. Keep the server-only `.env` (`DB_USER`, `DB_PASSWORD`) and
+   `compose.override.yml` there.
+2. Run `docker compose build app`, then `docker compose up -d --no-build --wait app`,
+   which waits for the readiness healthcheck.
 
-The self-hosted runner uses the `production` environment's `DB_USER` and
-`DB_PASSWORD` secrets, builds the app before replacing it and waits up to
-180 seconds for readiness. Keep PostgreSQL private. Terminate HTTPS at a
-reverse proxy on the host, forwarding `/api/v1` unchanged to the loopback
-binding. Keep the readiness endpoint internal.
+**Before deploying this upgrade with existing data**, [back up and migrate an isolated
+restore](#upgrade-an-existing-database). Do not deploy against an unreconciled schema.
+
+Keep PostgreSQL private. Terminate HTTPS at a reverse proxy on the host, forwarding
+`/api/v1` unchanged to the loopback binding. Keep the readiness endpoint internal.
