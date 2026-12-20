@@ -29,6 +29,8 @@ public class ProtocolDevice {
     private Long consumedKemId;
     @Column(length = 512, unique = true)
     private String pushToken;
+    @Column(nullable = false)
+    private boolean photoEnabled;
 
     public ProtocolDevice(String userId, KeyUpload upload) {
         this.userId = userId;
@@ -52,6 +54,7 @@ public class ProtocolDevice {
         consumedEcId = null;
         consumedKemId = null;
         pushToken = null;
+        photoEnabled = false;
     }
 
     public SignedEcPreKey signedPreKey() {

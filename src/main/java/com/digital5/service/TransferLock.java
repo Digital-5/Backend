@@ -1,7 +1,7 @@
 package com.digital5.service;
 
 import com.digital5.exception.DigitalException;
-import com.digital5.repository.AccountTransferRepository;
+import org.springframework.jdbc.core.JdbcTemplate;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
@@ -16,11 +16,11 @@ import org.springframework.stereotype.Component;
 public class TransferLock {
     public static final String CODE = "ACCOUNT_TRANSFER_IN_PROGRESS";
 
-    private final AccountTransferRepository transfers;
+    private final JdbcTemplate jdbc;
 
     public boolean isLocked(String userId) {
-        long now = System.currentTimeMillis();
-        return transfers.findById(userId).map(t -> t.isActive(now)).orElse(false);
+        return jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM account_transfer WHERE user_id = ? AND expires_at > ?)",
+                Boolean.class, userId, System.currentTimeMillis());
     }
 
     public void requireUnlocked(String... userIds) throws DigitalException {

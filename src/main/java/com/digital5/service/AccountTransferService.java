@@ -56,6 +56,7 @@ public class AccountTransferService {
     private final ProtocolEnvelopeRepository envelopes;
     private final ProtocolKeyService protocolKeys;
     private final XEdDsaVerifier verifier;
+    private final PhotoQueueService photos;
 
     /** The exact bytes the old phone signs to approve a transfer. */
     public static byte[] approvalPayload(String userId, String transferId, String nonce, String newIdentityKey) {
@@ -101,9 +102,9 @@ public class AccountTransferService {
             transfers.delete(claimed);
             transfers.flush();
         }
-        if (envelopes.existsByRecipientUserId(userId)) {
+        if (envelopes.existsByRecipientUserId(userId) || photos.hasPendingIncoming(userId)) {
             throw new DigitalException(HttpStatus.CONFLICT, PENDING_MESSAGES,
-                    "Fetch and acknowledge all pending messages before approving the transfer.");
+                    "Fetch and acknowledge all pending messages and photos before approving the transfer.");
         }
 
         byte[] signature = decode(approval.signature(), 64, -1, "signature");
@@ -120,9 +121,8 @@ public class AccountTransferService {
     }
 
     public AccountName complete(KeyUpload upload) throws DigitalException {
-        AccountTransfer found = transfers.findByNewIdentityKey(upload.identityKey())
+        String userId = transfers.findUserIdForCompletion(upload.identityKey())
                 .orElseThrow(AccountTransferService::noTransfer);
-        String userId = found.getUserId();
         AccountEntity account = lock(userId);
         // Re-read under the lock: the transfer may have been cancelled or restarted meanwhile.
         AccountTransfer transfer = transfers.findById(userId)
@@ -130,8 +130,13 @@ public class AccountTransferService {
                         && t.getNewIdentityKey().equals(upload.identityKey()))
                 .orElseThrow(AccountTransferService::noTransfer);
 
+        // Check again under the account lock; never orphan live old-phone photo ciphertext.
+        if (photos.hasPendingIncoming(userId)) {
+            throw new DigitalException(HttpStatus.CONFLICT, PENDING_MESSAGES, "Pending photos must be drained.");
+        }
         protocolKeys.replaceIdentity(userId, upload);
-        // The queue was empty at approval and nothing could be queued since, so this is a safety net.
+        account.advancePhotoGeneration();
+        // Preserve the upstream envelope safety net.
         envelopes.deleteAllForRecipient(userId);
         transfers.delete(transfer);
         return new AccountName(userId, account.getUsername());

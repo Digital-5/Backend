@@ -53,11 +53,7 @@ public class ProtocolMessageService {
         transferLock.requireUnlocked(senderId, recipientId);
         ProtocolDevice sender = devices.findById(senderId).orElseThrow(ProtocolMessageService::deviceNotFound);
         ProtocolDevice recipient = devices.findById(recipientId).orElseThrow(ProtocolMessageService::deviceNotFound);
-        byte[] expected = decode(envelope.recipientIdentityKey(), 33, 5, "recipientIdentityKey");
-        if (!Arrays.equals(expected, decode(recipient.getIdentityKey(), "recipient identity"))) {
-            throw new DigitalException(HttpStatus.CONFLICT, IDENTITY_CHANGED,
-                    "The recipient moved to a new phone. Start a new session.");
-        }
+        ProtocolEncoding.requireRecipientIdentity(envelope.recipientIdentityKey(), recipient.getIdentityKey());
         validateContent(envelope, sender.getIdentityKey());
         Envelope saved = envelopes.save(new ProtocolEnvelope(null, account.getUuid(), envelope.recipientUserId(),
                 envelope.type(), envelope.content())).toWire(account.getUsername());

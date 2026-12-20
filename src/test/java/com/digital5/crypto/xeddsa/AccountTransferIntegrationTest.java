@@ -1,5 +1,7 @@
 package com.digital5.crypto.xeddsa;
 
+import com.digital5.exception.DigitalException;
+import com.digital5.service.PhotoQueueService;
 import com.digital5.repository.AccountRepository;
 import com.digital5.repository.AccountTransferRepository;
 import com.digital5.repository.KeysRepository;
@@ -15,6 +17,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import tools.jackson.databind.JsonNode;
@@ -38,6 +41,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
 class AccountTransferIntegrationTest {
@@ -57,6 +61,9 @@ class AccountTransferIntegrationTest {
     @Autowired private ProtocolEnvelopeRepository envelopes;
     @Autowired private AccountTransferRepository transfers;
     @Autowired private org.springframework.transaction.support.TransactionTemplate transactions;
+
+    @Autowired private JdbcTemplate jdbc;
+    @Autowired private PhotoQueueService photos;
 
     private Phone alice;
     private Phone bob;
@@ -81,6 +88,8 @@ class AccountTransferIntegrationTest {
 
     private void delete(String id) {
         {
+            // The lifecycle tests drain or expire every photo before cleanup.
+            jdbc.update("DELETE FROM photo_transfer WHERE ciphertext IS NULL AND (sender_id = ? OR recipient_id = ?)", id, id);
             transfers.deleteById(id);
             envelopes.deleteAllForRecipient(id);
             envelopes.findAll().stream().filter(e -> e.getSenderUserId().equals(id)).forEach(envelopes::delete);
@@ -169,6 +178,132 @@ class AccountTransferIntegrationTest {
         send(post("messages", bob, body), 400);
     }
 
+    private static final String PHOTO_PROOF = "00".repeat(32);
+    private static final String PHOTO_HASH = "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925";
+
+    private long photoUsage() {
+        return jdbc.queryForObject("SELECT pending_bytes FROM photo_queue_usage WHERE id = 1", Long.class);
+    }
+
+    private void enablePhotos(Phone phone, int status) throws Exception {
+        send(endpoint("photos/capability", phone).PUT(HttpRequest.BodyPublishers.noBody()).build(), status);
+    }
+
+    private HttpRequest upload(Phone from, Phone to, UUID id) {
+        return endpoint("photos/" + id + "?recipient=" + to.userId(), from)
+                .header("X-Recipient-Identity-Key", to.identityKey())
+                .header("Content-Type", "application/octet-stream").header("X-Receipt-Hash", PHOTO_HASH)
+                .PUT(HttpRequest.BodyPublishers.ofByteArray(new byte[]{42})).build();
+    }
+
+    private void receipt(Phone phone, UUID id, int status) throws Exception {
+        send(endpoint("photos/" + id + "/receipt", phone).header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString("{\"receipt\":\"" + PHOTO_PROOF + "\"}")).build(), status);
+    }
+
+    @Test
+    void binaryPhotoPutPinsTheRecipientAcrossRetriesAndPhoneReplacement() throws Exception {
+        UUID accepted = UUID.randomUUID(), fresh = UUID.randomUUID();
+        long initialUsage = photoUsage();
+        enablePhotos(alice, 204);
+        var originalRequest = upload(bob, alice, accepted);
+        var queued = read(send(originalRequest, 200));
+        assertEquals(queued, read(send(originalRequest, 200)));
+        assertEquals(initialUsage + 1, photoUsage());
+        receipt(alice, accepted, 204);
+        var delivered = read(send(get("photos/" + accepted + "/status", bob), 200));
+
+        var challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        Phone replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        send(post("account/transfer/approve", alice, approval(alice, challenge, replacement.identityKey(), alice.seed())), 204);
+        send(postAnonymous("account/transfer/complete", keyUpload(replacement.identity())), 200);
+        enablePhotos(replacement, 204);
+
+        assertCode("IDENTITY_CHANGED", send(upload(bob, alice, fresh), 409)); // Old key, same UUID.
+        assertCode("IDENTITY_CHANGED", send(originalRequest, 409)); // Even an otherwise exact retry.
+        send(upload(bob, replacement, accepted), 409); // A fresh pin cannot rebind an accepted ID.
+        assertEquals(delivered, read(send(get("photos/" + accepted + "/status", bob), 200)));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM photo_transfer WHERE transfer_id = ?", Integer.class, fresh));
+        assertEquals(initialUsage, photoUsage());
+        send(upload(bob, replacement, fresh), 200);
+        receipt(replacement, fresh, 204);
+        assertEquals(initialUsage, photoUsage());
+    }
+
+    @Test
+    void photoInboxMustDrainButOutgoingDeliverySurvivesTheSendersMove() throws Exception {
+        UUID incoming = UUID.randomUUID(), outgoing = UUID.randomUUID();
+        long initialUsage = photoUsage();
+        // Model a request whose JWT verification finished before the phone moved.
+        var oldAuthorization = accounts.findById(alice.userId()).orElseThrow();
+        enablePhotos(alice, 204);
+        enablePhotos(bob, 204);
+        send(upload(bob, alice, incoming), 200);
+        send(upload(alice, bob, outgoing), 200);
+        JsonNode challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        Phone replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        var approve = post("account/transfer/approve", alice, approval(alice, challenge, replacement.identityKey(), alice.seed()));
+        assertCode("PENDING_MESSAGES", send(approve, 409));
+        assertCode("ACCOUNT_TRANSFER_IN_PROGRESS", send(upload(bob, alice, incoming), 423));
+        assertCode("ACCOUNT_TRANSFER_IN_PROGRESS", send(upload(alice, bob, UUID.randomUUID()), 423));
+        enablePhotos(alice, 423);
+        send(endpoint("photos/" + incoming, alice).GET().build(), 200);
+        receipt(alice, incoming, 204);
+        assertEquals(initialUsage + 1, photoUsage());
+        send(approve, 204);
+        send(postAnonymous("account/transfer/complete", keyUpload(replacement.identity())), 200);
+        var stale = assertThrows(DigitalException.class,
+                () -> photos.enable(oldAuthorization));
+        assertEquals(401, stale.getStatusCode().value());
+        enablePhotos(alice, 400); // old signature is invalid
+        send(upload(bob, replacement, UUID.randomUUID()), 409); // capability was per installation
+        enablePhotos(replacement, 204);
+        receipt(replacement, incoming, 404); // cannot act on old inbound history
+        send(endpoint("photos/" + outgoing, bob).GET().build(), 200);
+        assertEquals(initialUsage + 1, photoUsage());
+        receipt(bob, outgoing, 204);
+        receipt(bob, outgoing, 204);
+        assertEquals(initialUsage, photoUsage());
+        send(get("photos/" + outgoing + "/status", replacement), 404); // receipt not inherited
+        send(upload(replacement, bob, outgoing), 409); // cannot reclaim the old ID by retrying
+        UUID fresh = UUID.randomUUID();
+        send(upload(bob, replacement, fresh), 200);
+        var denied = assertThrows(DigitalException.class,
+                () -> photos.download(oldAuthorization, fresh));
+        assertEquals(401, denied.getStatusCode().value());
+        receipt(replacement, fresh, 204);
+    }
+
+    @Test
+    void cancellingPreservesPhotoOptInAndAnExpiredBlobDoesNotPreventApproval() throws Exception {
+        enablePhotos(alice, 204);
+        send(post("account/transfer/challenge", alice, Map.of()), 200);
+        send(endpoint("account/transfer", alice).DELETE().build(), 204);
+        UUID incoming = UUID.randomUUID();
+        send(upload(bob, alice, incoming), 200);
+        assertEquals(1, jdbc.update("UPDATE photo_transfer SET expires_at = 0 WHERE transfer_id = ?", incoming));
+        JsonNode challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        Phone replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        send(post("account/transfer/approve", alice, approval(alice, challenge, replacement.identityKey(), alice.seed())), 204);
+        var badKeys = new java.util.HashMap<>(keyUpload(replacement.identity()));
+        badKeys.put("signedPreKey", keyUpload(bob.identity()).get("signedPreKey"));
+        send(postAnonymous("account/transfer/complete", badKeys), 400);
+        send(endpoint("account/transfer", alice).DELETE().build(), 204);
+        UUID fresh = UUID.randomUUID();
+        send(upload(bob, alice, fresh), 200);
+        receipt(alice, fresh, 204);
+    }
+
+    @Test
+    void restartedTransferDoesNotAuthorizePreviouslyApprovedReplacement() throws Exception {
+        JsonNode first = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        Phone replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        send(post("account/transfer/approve", alice, approval(alice, first, replacement.identityKey(), alice.seed())), 204);
+        send(post("account/transfer/challenge", alice, Map.of()), 200);
+        send(postAnonymous("account/transfer/complete", keyUpload(replacement.identity())), 404);
+        send(get("account/status", alice), 200);
+    }
+
     // --- helpers ---
 
     private Phone registerPhone() throws Exception {
@@ -247,7 +382,8 @@ class AccountTransferIntegrationTest {
     private String send(HttpRequest request, int expectedStatus) throws IOException, InterruptedException {
         var response = client.send(request, HttpResponse.BodyHandlers.ofString());
         assertEquals(expectedStatus, response.statusCode(),
-                request.method() + " " + request.uri().getPath() + " -> " + response.body());
+                () -> request.method() + " " + request.uri().getPath() + (response.statusCode() == 409
+                        ? " [" + read(response.body()).path("code").asString("uncoded conflict") + "]" : ""));
         return response.body();
     }
 
