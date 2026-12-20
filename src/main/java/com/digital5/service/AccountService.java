@@ -1,5 +1,6 @@
 package com.digital5.service;
 
+import com.digital5.data.models.ProtocolWire.AccountName;
 import com.digital5.data.AccountStatus;
 import com.digital5.data.models.OneTimeKeyModel;
 import com.digital5.data.models.ProtocolWire.KeyUpload;
@@ -10,6 +11,7 @@ import com.digital5.logger.LogLevel;
 import com.digital5.logger.Logger;
 import com.digital5.data.models.RegisterModel;
 import com.digital5.repository.AccountRepository;
+import com.digital5.repository.ProtocolDeviceRepository;
 import org.jspecify.annotations.NonNull;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
@@ -19,6 +21,7 @@ import lombok.AllArgsConstructor;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.UUID;
+import java.util.Locale;
 
 @Service
 @AllArgsConstructor
@@ -29,19 +32,44 @@ public class AccountService {
     private PublicKeyService publicKeyService;
     private JWTService jwtService;
     private ProtocolKeyService protocolKeyService;
+    private ProtocolDeviceRepository devices;
+
+    private static String normalizeUsername(String username) throws DigitalException {
+        String normalized = username.trim().toLowerCase(Locale.ROOT);
+        if (!normalized.matches("[a-z0-9]{4,30}")) {
+            throw new DigitalException(HttpStatus.BAD_REQUEST, "Use 4-30 letters or numbers for a username.");
+        }
+        return normalized;
+    }
+
+    @Transactional(readOnly = true)
+    public AccountName lookupUsername(String requesterId, String username) throws DigitalException {
+        var matches = accountRepository.findAllByUsernameIgnoreCase(normalizeUsername(username));
+        if (matches.size() > 1) {
+            throw new DigitalException(HttpStatus.CONFLICT, "This username matches multiple legacy accounts.");
+        }
+        if (matches.isEmpty() || !devices.existsById(matches.getFirst().getUuid())) {
+            throw new DigitalException(HttpStatus.NOT_FOUND, "No messaging account has that username.");
+        }
+        AccountEntity account = matches.getFirst();
+        if (requesterId.equals(account.getUuid())) {
+            throw new DigitalException(HttpStatus.BAD_REQUEST, "You cannot start a chat with yourself.");
+        }
+        return new AccountName(account.getUuid(), account.getUsername());
+    }
 
     @Transactional(rollbackFor = DigitalException.class)
     public String registerNewUser(@NonNull RegisterModel registerModel) throws DigitalException {
-
-        if (!registerModel.getUsername().toLowerCase().matches("^[a-z0-9]{4,30}$")) {
-            throw new DigitalException(HttpStatus.BAD_REQUEST, "Invalid Username, should be only alphanumeric between 4-30 characters.");
+        String username = normalizeUsername(registerModel.getUsername());
+        if (!accountRepository.findAllByUsernameIgnoreCase(username).isEmpty()) {
+            throw new DigitalException(HttpStatus.CONFLICT, "Username already registered.");
         }
 
         UUID uuid = UUID.randomUUID();
         try{
             AccountEntity user = new AccountEntity(
                 uuid.toString(),
-                registerModel.getUsername(),
+                username,
                     AccountStatus.UNVERIFIED.toShort(),
                 System.currentTimeMillis()
             );

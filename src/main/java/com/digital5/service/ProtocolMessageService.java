@@ -3,12 +3,15 @@ package com.digital5.service;
 import com.digital5.data.models.ProtocolWire.Envelope;
 import com.digital5.data.models.ProtocolWire.MessageType;
 import com.digital5.data.models.ProtocolWire.SendEnvelope;
+import com.digital5.entity.AccountEntity;
 import com.digital5.entity.ProtocolDevice;
 import com.digital5.entity.ProtocolEnvelope;
 import com.digital5.exception.DigitalException;
+import com.digital5.repository.AccountRepository;
 import com.digital5.repository.ProtocolDeviceRepository;
 import com.digital5.repository.ProtocolEnvelopeRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 
 import static com.digital5.data.models.ProtocolWire.MAX_KEY_ID;
@@ -33,22 +37,30 @@ public class ProtocolMessageService {
     private final ProtocolDeviceRepository devices;
     private final ProtocolEnvelopeRepository envelopes;
     private final JsonMapper jsonMapper;
+    private final AccountRepository accounts;
+    private final ApplicationEventPublisher events;
 
     @Transactional
-    public Envelope send(String senderId, SendEnvelope envelope) throws DigitalException {
-        ProtocolDevice sender = devices.findById(senderId).orElseThrow(ProtocolMessageService::deviceNotFound);
+    public Envelope send(AccountEntity account, SendEnvelope envelope) throws DigitalException {
+        ProtocolDevice sender = devices.findById(account.getUuid()).orElseThrow(ProtocolMessageService::deviceNotFound);
         if (!devices.existsById(envelope.recipientUserId())) {
             throw deviceNotFound();
         }
         validateContent(envelope, sender.getIdentityKey());
-        return envelopes.save(new ProtocolEnvelope(null, senderId, envelope.recipientUserId(),
-                envelope.type(), envelope.content())).toWire();
+        Envelope saved = envelopes.save(new ProtocolEnvelope(null, account.getUuid(), envelope.recipientUserId(),
+                envelope.type(), envelope.content())).toWire(account.getUsername());
+        events.publishEvent(new PushNotifications.MessageQueued(envelope.recipientUserId()));
+        return saved;
     }
 
     @Transactional(readOnly = true)
     public List<Envelope> pending(String recipientId) {
-        return envelopes.findFirst50ByRecipientUserIdOrderById(recipientId)
-                .stream().map(ProtocolEnvelope::toWire).toList();
+        var pending = envelopes.findFirst50ByRecipientUserIdOrderById(recipientId);
+        if (pending.isEmpty()) return List.of();
+        var usernames = new HashMap<String, String>();
+        accounts.findAllById(pending.stream().map(ProtocolEnvelope::getSenderUserId).distinct().toList())
+                .forEach(account -> usernames.put(account.getUuid(), account.getUsername()));
+        return pending.stream().map(envelope -> envelope.toWire(usernames.get(envelope.getSenderUserId()))).toList();
     }
 
     @Transactional

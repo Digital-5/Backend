@@ -4,8 +4,10 @@ import com.digital5.data.models.ProtocolWire.*;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
+import org.hibernate.annotations.DynamicUpdate;
 
 @Entity
+@DynamicUpdate
 @Getter
 @NoArgsConstructor
 public class ProtocolDevice {
@@ -25,6 +27,8 @@ public class ProtocolDevice {
     private String kemKeySignature;
     private Long consumedEcId;
     private Long consumedKemId;
+    @Column(length = 512, unique = true)
+    private String pushToken;
 
     public ProtocolDevice(String userId, KeyUpload upload) {
         this.userId = userId;
