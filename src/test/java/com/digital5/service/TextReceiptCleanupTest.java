@@ -10,6 +10,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 @SpringBootTest(properties = {"D5_FIREBASE_PROJECT_ID=", "text.retry.sweep-delay-ms=3600000",
+        "spring.datasource.driver-class-name=org.h2.Driver", "spring.datasource.username=sa", "spring.datasource.password=",
         "spring.datasource.url=jdbc:h2:mem:text_cleanup;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE"})
 class TextReceiptCleanupTest {
     @Autowired JdbcTemplate jdbc;

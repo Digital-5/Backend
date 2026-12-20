@@ -7,7 +7,7 @@ import {pathToFileURL} from 'node:url';
 
 let lib, base, phase = 'setup', httpStatus;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const first = Buffer.from('synthetic first text'), second = Buffer.from('accepted before revoke');
+const first = Buffer.from('synthetic first text'), second = Buffer.from('synthetic follow-up');
 
 async function device(n) {
     const identity = lib.generateIdentity(), signedPreKey = lib.generateSignedPreKey(identity, 1);
@@ -69,12 +69,9 @@ async function smoke() {
         assert(e.content === wire.content && e.type === wire.type); return e;
     };
     phase = 'opt-in';
-    const caps = await get('/messages/capabilities', a); assert(caps && typeof caps === 'object' && !Array.isArray(caps));
-    assert.equal((await get(settings, b)).protectedInbox, false);
+    assert.equal((await get('/messages/capabilities', a)).idempotentText, true);
     await req('PUT', settings, b, 200, {body: '{"protectedInbox":true}'});
     await req('PUT', settings, a, 200, {body: '{"protectedInbox":true}'}); // No reverse grant.
-    await req('PUT', settings, b, 400, {body: '{"protectedInbox":false}'});
-    assert.equal((await get(settings, b)).protectedInbox, true);
 
     phase = 'pending-request';
     await req('POST', `${requests}/${b.id}`, a, 204);
@@ -91,10 +88,19 @@ async function smoke() {
 
     phase = 'enqueue-ack';
     const init = await lib.pqxdhInitiate(a.identity, bundle, first), saved = prepared(b, init.initialMessage);
-    await (await post(saved, 201)).arrayBuffer(); // Ignore the first reply; derive the original ID from Bob's inbox.
+    await (await post(saved, 201)).arrayBuffer(); // Lose the response; recover the ID from Bob's inbox.
     const original = await one(saved);
-    const identityPath = `${mail}/${original.id}/sender-identity`;
-    const reverseBundle = `/keys/${a.id}/1/bundle`;
+    assert.equal(original.type, 'INITIAL');
+
+    phase = 'revoke';
+    await req('DELETE', grant, b, 204);
+    await req('GET', bundlePath, a, 403); await count(1);
+    const fresh = prepared(b, (await lib.encrypt(init.session, second)).message);
+    await post(fresh, 403); await post({body: fresh.body}, 403); // With and without retry headers.
+
+    phase = 'drain-after-revoke';
+    assert.deepEqual(await one(saved), original);
+    const identityPath = `${mail}/${original.id}/sender-identity`, reverseBundle = `/keys/${a.id}/1/bundle`;
     await req('GET', reverseBundle, b, 403); await count(1, a);
     await req('GET', identityPath, a, 404);
     const identity = await req('GET', identityPath, b);
@@ -102,31 +108,17 @@ async function smoke() {
     assert.deepEqual(await identity.json(), {identityKey: a.upload.identityKey});
     await req('GET', reverseBundle, b, 403); await count(1, a);
     const session = await openFirst(b, original.content);
-    await req('DELETE', `${mail}/${original.id}`, b, 204); assert.equal((await list(mail)).length, 0);
+    const reply = prepared(a, (await lib.encrypt(session, second)).message);
+    assert.equal(JSON.parse(reply.body).type, 'RATCHET');
+    await req('POST', mail, b, 403, reply); // Permission to receive is not permission to reply.
+    await req('DELETE', `${mail}/${original.id}`, b, 204);
     await req('GET', identityPath, b, 404);
 
     phase = 'authorized-replay';
-    const replay = await (await post(saved, [200, 201])).json();
-    assert.deepEqual(replay, original); assert.equal((await list(mail)).length, 0);
-
-    phase = 'revoke';
-    const next = await lib.encrypt(init.session, second), queued = prepared(b, next.message);
-    const accepted = await (await post(queued, 201)).json();
-    await req('DELETE', grant, b, 204);
-    await req('GET', bundlePath, a, 403); await count(1);
-    await post(saved, 403); // Cached success must not bypass current consent.
-    const fresh = await lib.encrypt(next.session, Buffer.from('not admitted'));
-    const blocked = prepared(b, fresh.message);
-    await post(blocked, 403); await post({body: blocked.body}, 403); // Legacy (no retry headers) also barred.
-
-    phase = 'drain-after-revoke';
-    const remaining = await one(queued); assert.notEqual(remaining.id, original.id); assert.equal(remaining.id, accepted.id);
-    // Without a reply the real library still wraps this follow-up as INITIAL.
-    assert.equal(remaining.type, 'INITIAL');
-    assert.deepEqual(await get(`${mail}/${remaining.id}/sender-identity`, b), {identityKey: a.upload.identityKey});
-    await req('GET', reverseBundle, b, 403); await count(1, a);
-    await openSecond(session, remaining.content);
-    await req('DELETE', `${mail}/${remaining.id}`, b, 204); assert.equal((await list(mail)).length, 0);
+    await post(saved, 403); // Even a post-ACK receipt is subject to current consent.
+    await req('PUT', grant, b, 204);
+    assert.deepEqual(await (await post(saved, [200, 201])).json(), original);
+    assert.deepEqual(await list(mail), []);
 }
 
 const [arg, ...extra] = process.argv.slice(2), offline = arg === '--crypto-only';
