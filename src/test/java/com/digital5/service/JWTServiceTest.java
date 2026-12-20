@@ -51,7 +51,7 @@ class JWTServiceTest {
 
     private String validPayload() {
         long now = Instant.now().getEpochSecond();
-        long exp = Instant.now().plusSeconds(3600).getEpochSecond();
+        long exp = Instant.now().plusSeconds(600).getEpochSecond();
         return "{\"sub\":\"" + TEST_UUID + "\",\"iat\":" + now + ",\"exp\":" + exp + "}";
     }
 
@@ -113,7 +113,7 @@ class JWTServiceTest {
     @Test
     void verifyJWT_missingSubject_throwsException() {
         long now = Instant.now().getEpochSecond();
-        String payload = "{\"iat\":" + now + ",\"exp\":" + (now + 3600) + "}";
+        String payload = "{\"iat\":" + now + ",\"exp\":" + (now + 600) + "}";
         String token = buildJwt(validHeader(), payload, "sig");
         assertThrows(DigitalException.class, () -> jwtService.verifyJWT(token));
     }
@@ -145,8 +145,9 @@ class JWTServiceTest {
         mockAccountExists();
         mockSignatureValid();
 
-        long future = Instant.now().plusSeconds(3600).getEpochSecond();
-        long exp = Instant.now().plusSeconds(7200).getEpochSecond();
+        // iat beyond the 60s clock-skew allowance, exp still within the 15 min max
+        long future = Instant.now().plusSeconds(300).getEpochSecond();
+        long exp = Instant.now().plusSeconds(600).getEpochSecond();
         String payload = "{\"sub\":\"" + TEST_UUID + "\",\"iat\":" + future + ",\"exp\":" + exp + "}";
 
         String token = buildJwt(validHeader(), payload, "sig");
@@ -159,8 +160,8 @@ class JWTServiceTest {
         mockSignatureValid();
 
         long now = Instant.now().getEpochSecond();
-        // Expires in 2 days (exceeds 1 day max)
-        long exp = Instant.now().plusSeconds(2 * 86400).getEpochSecond();
+        // Expires in 16 minutes (exceeds 15 minute max)
+        long exp = Instant.now().plusSeconds(16 * 60).getEpochSecond();
         String payload = "{\"sub\":\"" + TEST_UUID + "\",\"iat\":" + now + ",\"exp\":" + exp + "}";
 
         String token = buildJwt(validHeader(), payload, "sig");
@@ -190,7 +191,7 @@ class JWTServiceTest {
         mockAccountExists();
         mockSignatureValid();
 
-        long exp = Instant.now().plusSeconds(3600).getEpochSecond();
+        long exp = Instant.now().plusSeconds(600).getEpochSecond();
         String payload = "{\"sub\":\"" + TEST_UUID + "\",\"exp\":" + exp + "}";
 
         String token = buildJwt(validHeader(), payload, "sig");
