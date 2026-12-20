@@ -48,6 +48,8 @@ public final class ProtocolWire {
                                @NotNull MessageType type,
                                @NotBlank @Size(max = MAX_CONTENT) String content) {}
 
+    public record AccountName(String userId, String username) {}
+
     public record Envelope(long id, String senderUserId, int senderDeviceId, String recipientUserId,
-                           int recipientDeviceId, MessageType type, String content) {}
+                           int recipientDeviceId, MessageType type, String content, String senderUsername) {}
 }

@@ -53,6 +53,29 @@ class FlywayMigrationTest {
     }
 
     @Test
+    void pushTokenUpgradePreservesDevicesAndEnforcesTokenUniqueness() {
+        try (var dataSource = database("push_token_migration")) {
+            var jdbc = new JdbcTemplate(dataSource);
+            Flyway.configure().dataSource(dataSource).target("3").load().migrate();
+            String insert = """
+                    INSERT INTO protocol_device (user_id, identity_key, signed_key_id, signed_key,
+                        signed_key_signature, kem_key_id, kem_key, kem_key_signature)
+                    VALUES (?, '01', 1, '02', '03', 1, '04', '05')
+                    """;
+            jdbc.update(insert, "01");
+            jdbc.update(insert, "02");
+
+            Flyway.configure().dataSource(dataSource).load().migrate();
+
+            assertEquals(List.of("01", "02"), jdbc.queryForList(
+                    "SELECT user_id FROM protocol_device WHERE push_token IS NULL ORDER BY user_id", String.class));
+            String register = "UPDATE protocol_device SET push_token = ? WHERE user_id = ?";
+            jdbc.update(register, "x".repeat(512), "01");
+            assertThrows(DuplicateKeyException.class, () -> jdbc.update(register, "x".repeat(512), "02"));
+        }
+    }
+
+    @Test
     void oneTimeKeyIdsAreUniqueWithinAnAccountAndKeyKind() {
         try (var dataSource = database("protocol_keys")) {
             Flyway.configure().dataSource(dataSource).load().migrate();

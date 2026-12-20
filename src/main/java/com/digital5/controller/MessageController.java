@@ -27,7 +27,7 @@ public class MessageController {
     @ResponseStatus(HttpStatus.CREATED)
     public Envelope sendEnvelope(@AuthenticationPrincipal AccountEntity account, @Valid @RequestBody SendEnvelope envelope)
             throws DigitalException {
-        return messages.send(account.getUuid(), envelope);
+        return messages.send(account, envelope);
     }
 
     @GetMapping
