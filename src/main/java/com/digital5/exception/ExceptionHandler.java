@@ -1,5 +1,6 @@
 package com.digital5.exception;
 
+import java.util.Map;
 import com.digital5.logger.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -18,11 +19,12 @@ public class ExceptionHandler {
     private static final org.slf4j.Logger log = LoggerFactory.getLogger(ExceptionHandler.class);
 
     @org.springframework.web.bind.annotation.ExceptionHandler
-    public ResponseEntity<String> handleErrors(Throwable exception) {
+    public ResponseEntity<Map<String, String>> handleErrors(Throwable exception) {
 
         if (exception instanceof DigitalException digitalException) {
             Logger.logBackendException(digitalException);
-            ErrorResponse errorResponse = new ErrorResponse(digitalException.getStatusCode(), digitalException.getMessage());
+            ErrorResponse errorResponse = new ErrorResponse(digitalException.getStatusCode(), digitalException.getCode(),
+                    digitalException.getMessage());
             return errorResponse.toResponseEntity();
 
         }else if (exception instanceof HttpRequestMethodNotSupportedException) {

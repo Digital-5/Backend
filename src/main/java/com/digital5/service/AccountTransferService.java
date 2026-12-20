@@ -1,0 +1,152 @@
+package com.digital5.service;
+
+import com.digital5.crypto.exception.SignatureVerificationException;
+import com.digital5.crypto.xeddsa.XEdDsaVerifier;
+import com.digital5.data.models.ProtocolWire.AccountName;
+import com.digital5.data.models.ProtocolWire.KeyUpload;
+import com.digital5.data.models.ProtocolWire.TransferApproval;
+import com.digital5.data.models.ProtocolWire.TransferChallenge;
+import com.digital5.entity.AccountEntity;
+import com.digital5.entity.AccountTransfer;
+import com.digital5.entity.PublicKeysEntity;
+import com.digital5.exception.DigitalException;
+import com.digital5.repository.AccountRepository;
+import com.digital5.repository.AccountTransferRepository;
+import com.digital5.repository.KeysRepository;
+import com.digital5.repository.ProtocolEnvelopeRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.UUID;
+
+import static com.digital5.service.ProtocolEncoding.decode;
+import static com.digital5.service.ProtocolEncoding.invalid;
+
+/**
+ * Moves an account to a new phone in three steps:
+ * <ol>
+ *   <li>{@link #challenge}: the old phone (JWT) gets a one-time nonce. The account is locked from now on.</li>
+ *   <li>{@link #approve}: the old phone signs the nonce together with the new phone's public identity key
+ *       using its current identity key. This proves possession of the private key, which a replayed JWT
+ *       cannot. Requires an empty message queue.</li>
+ *   <li>{@link #complete}: the new phone uploads keys for exactly the approved identity key. The prekey
+ *       signatures prove it holds the matching private key. Old keys are replaced and the lock ends.</li>
+ * </ol>
+ * An unfinished transfer expires after {@link #TTL_MS} and nothing changes.
+ */
+@Service
+@RequiredArgsConstructor
+@Transactional(rollbackFor = DigitalException.class)
+public class AccountTransferService {
+    static final long TTL_MS = 10 * 60 * 1000;
+    static final String SIGNATURE_CONTEXT = "D5-ACCOUNT-TRANSFER-v1";
+    public static final String PENDING_MESSAGES = "PENDING_MESSAGES";
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private final AccountRepository accounts;
+    private final AccountTransferRepository transfers;
+    private final KeysRepository authKeys;
+    private final ProtocolEnvelopeRepository envelopes;
+    private final ProtocolKeyService protocolKeys;
+    private final XEdDsaVerifier verifier;
+
+    /** The exact bytes the old phone signs to approve a transfer. */
+    public static byte[] approvalPayload(String userId, String transferId, String nonce, String newIdentityKey) {
+        return String.join("\n", SIGNATURE_CONTEXT, userId, transferId, nonce, newIdentityKey)
+                .getBytes(StandardCharsets.UTF_8);
+    }
+
+    public TransferChallenge challenge(String userId) throws DigitalException {
+        lock(userId);
+        byte[] nonce = new byte[32];
+        RANDOM.nextBytes(nonce);
+        // Starting again replaces any earlier, unfinished transfer of this account.
+        AccountTransfer transfer = transfers.findById(userId).orElseGet(AccountTransfer::new);
+        transfer.setUserId(userId);
+        transfer.setTransferId(UUID.randomUUID().toString());
+        transfer.setNonce(Base64.getEncoder().encodeToString(nonce));
+        transfer.setNewIdentityKey(null);
+        transfer.setExpiresAt(System.currentTimeMillis() + TTL_MS);
+        transfers.save(transfer);
+        return new TransferChallenge(transfer.getTransferId(), transfer.getNonce(), transfer.getExpiresAt());
+    }
+
+    public void approve(String userId, TransferApproval approval) throws DigitalException {
+        lock(userId);
+        long now = System.currentTimeMillis();
+        AccountTransfer transfer = transfers.findById(userId)
+                .filter(t -> t.isActive(now) && t.getTransferId().equals(approval.transferId()))
+                .orElseThrow(AccountTransferService::noTransfer);
+        if (transfer.isApproved()) {
+            throw new DigitalException(HttpStatus.CONFLICT, "Transfer already approved.");
+        }
+        byte[] newIdentity = decode(approval.newIdentityKey(), 33, 5, "newIdentityKey");
+        PublicKeysEntity current = authKeys.findById(userId).orElseThrow(AccountTransferService::noTransfer);
+        String newIdentityHex = HexFormat.of().formatHex(newIdentity, 1, 33);
+        if (authKeys.existsByIdentityKeyIgnoreCase(newIdentityHex)) {
+            throw new DigitalException(HttpStatus.CONFLICT, "Identity key already registered.");
+        }
+        var claimed = transfers.findByNewIdentityKey(approval.newIdentityKey()).orElse(null);
+        if (claimed != null) {
+            if (claimed.isActive(now)) {
+                throw new DigitalException(HttpStatus.CONFLICT, "Identity key is already part of a transfer.");
+            }
+            transfers.delete(claimed);
+            transfers.flush();
+        }
+        if (envelopes.existsByRecipientUserId(userId)) {
+            throw new DigitalException(HttpStatus.CONFLICT, PENDING_MESSAGES,
+                    "Fetch and acknowledge all pending messages before approving the transfer.");
+        }
+
+        byte[] signature = decode(approval.signature(), 64, -1, "signature");
+        byte[] payload = approvalPayload(userId, transfer.getTransferId(), transfer.getNonce(),
+                approval.newIdentityKey());
+        try {
+            if (!verifier.verify(HexFormat.of().parseHex(current.getIdentityKey()), payload, signature)) {
+                throw invalid("transfer signature");
+            }
+        } catch (SignatureVerificationException e) {
+            throw new DigitalException(HttpStatus.INTERNAL_SERVER_ERROR, "Signature verification unavailable.");
+        }
+        transfer.setNewIdentityKey(approval.newIdentityKey());
+    }
+
+    public AccountName complete(KeyUpload upload) throws DigitalException {
+        AccountTransfer found = transfers.findByNewIdentityKey(upload.identityKey())
+                .orElseThrow(AccountTransferService::noTransfer);
+        String userId = found.getUserId();
+        AccountEntity account = lock(userId);
+        // Re-read under the lock: the transfer may have been cancelled or restarted meanwhile.
+        AccountTransfer transfer = transfers.findById(userId)
+                .filter(t -> t.isActive(System.currentTimeMillis()) && t.isApproved()
+                        && t.getNewIdentityKey().equals(upload.identityKey()))
+                .orElseThrow(AccountTransferService::noTransfer);
+
+        protocolKeys.replaceIdentity(userId, upload);
+        // The queue was empty at approval and nothing could be queued since, so this is a safety net.
+        envelopes.deleteAllForRecipient(userId);
+        transfers.delete(transfer);
+        return new AccountName(userId, account.getUsername());
+    }
+
+    public void cancel(String userId) throws DigitalException {
+        lock(userId);
+        transfers.findById(userId).ifPresent(transfers::delete);
+    }
+
+    private AccountEntity lock(String userId) throws DigitalException {
+        return accounts.lockByUuid(userId).orElseThrow(AccountTransferService::noTransfer);
+    }
+
+    private static DigitalException noTransfer() {
+        return new DigitalException(HttpStatus.NOT_FOUND, "No matching account transfer.");
+    }
+}
