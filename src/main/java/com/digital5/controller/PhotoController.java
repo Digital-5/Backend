@@ -45,6 +45,7 @@ public class PhotoController {
     public Status upload(@AuthenticationPrincipal AccountEntity account, @PathVariable String id,
                          @RequestParam String recipient, @RequestHeader("X-Receipt-Hash") String hash,
                          @RequestHeader("X-Recipient-Identity-Key") String recipientIdentityKey,
+                         @RequestHeader(name = "X-Photo-Staged", required = false) String staged,
                          HttpServletRequest request) throws IOException, DigitalException {
         if (request.getContentType() == null) {
             throw new DigitalException(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Expected application/octet-stream.");
@@ -52,9 +53,10 @@ public class PhotoController {
         UUID transfer = uuid(id);
         String recipientId = uuid(recipient).toString();
         if (!HEX_32_BYTES.matcher(hash).matches()) throw badRequest("Invalid receipt hash.");
+        if (staged != null && !"true".equals(staged)) throw badRequest("Invalid photo staging header.");
         byte[] ciphertext = readBounded(request, MAX_CIPHERTEXT);
         if (ciphertext.length == 0) throw badRequest("Expected photo ciphertext.");
-        return photos.upload(account, recipientId, recipientIdentityKey, transfer, ciphertext, hash);
+        return photos.upload(account, recipientId, recipientIdentityKey, transfer, ciphertext, hash, staged != null);
     }
 
     @GetMapping(value = "/{id}", produces = MediaType.APPLICATION_OCTET_STREAM_VALUE)
@@ -99,7 +101,7 @@ public class PhotoController {
         return body;
     }
 
-    private static UUID uuid(String value) throws DigitalException {
+    static UUID uuid(String value) throws DigitalException {
         try {
             UUID parsed = UUID.fromString(value);
             if (parsed.toString().equalsIgnoreCase(value)) return parsed; // Reject shortened UUID forms.

@@ -37,11 +37,14 @@ public final class ProtocolWire {
     public record OneTimeUpload(@Size(max = 100) List<@NotNull @Valid EcPreKey> oneTimePreKeys,
                                 @Size(max = 100) List<@NotNull @Valid SignedKemPreKey> oneTimeKemPreKeys) {}
 
+    public record SenderIdentity(String identityKey) {}
     public record Counts(long oneTimePreKeys, long oneTimeKemPreKeys) {}
     public record Bundle(String identityKey, SignedEcPreKey signedPreKey, KemPreKey kemPreKey,
                          EcPreKey oneTimePreKey) {}
 
     public enum MessageType { INITIAL, RATCHET }
+
+    public record MessageCapabilities(boolean idempotentText, long retryWindowSeconds) {}
 
     public record SendEnvelope(@NotBlank @Size(max = 36) String recipientUserId,
                                @NotNull @Min(DEVICE_ID) @Max(DEVICE_ID) Integer recipientDeviceId,

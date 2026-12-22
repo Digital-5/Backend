@@ -12,7 +12,6 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
@@ -62,22 +61,22 @@ public class JWTService {
 
             String[] parts = token.split("\\.");
             if (parts.length != 3) {
-                throw reject("token does not have 3 parts (" + parts.length + ")");
+                throw reject("structure");
             }
 
             // 1. Validate header structure (cheap, no I/O)
             if (!validateHeader(parts[0])) {
-                throw reject("header is not {alg: XEdDSA, typ: JWT}");
+                throw reject("header");
             }
 
             // 2. Extract subject from payload without DB lookup
             String payloadJson = decodeBase64url(parts[1]);
             JsonNode payloadRoot = objectMapper.readTree(payloadJson);
             if (!payloadRoot.has("sub")) {
-                throw reject("payload has no sub claim");
+                throw reject("missing subject");
             }
             String uuid = payloadRoot.path("sub").asString(null);
-            if (uuid == null) throw reject("payload has no sub claim");
+            if (uuid == null) throw reject("missing subject");
 
             // Capture the account generation BEFORE checking the stored signing key. A request
             // already in flight at rollover must never acquire the replacement phone's authority.
@@ -85,7 +84,7 @@ public class JWTService {
             // 3. Verify signature against the stored identity
             String signedData = parts[0] + "." + parts[1];
             if (!publicKeyService.verifySignature(uuid, signedData, parts[2])) {
-                throw reject("signature verification failed for sub " + uuid);
+                throw reject("signature");
             }
 
             // 4. Check timestamps against the same payload and account snapshot.
@@ -97,12 +96,12 @@ public class JWTService {
         } catch (DigitalException e) {
             throw e;
         } catch (IllegalArgumentException e) {
-            Logger.log(LogLevel.WARN, "JWT rejected: not decodable (" + e.getMessage() + ")");
+            Logger.log(LogLevel.WARN, "JWT rejected: encoding");
             throw new DigitalException(HttpStatus.BAD_REQUEST, "Invalid JWT token.");
         }
     }
 
-    // Logs the specific reason (never the token) and returns the generic client-facing error.
+    // Logs a fixed category (never claims, tokens or exception messages) and returns the generic client-facing error.
     private static DigitalException reject(String reason) {
         Logger.log(LogLevel.WARN, "JWT rejected: " + reason);
         return new DigitalException(HttpStatus.BAD_REQUEST, "Invalid JWT token format.");
@@ -125,10 +124,8 @@ public class JWTService {
 
     private boolean validatePayload(JsonNode root, AccountEntity account) throws DigitalException {
         try {
-            String uuid = root.get("sub").asString();
-
             if (account == null) {
-                Logger.log(LogLevel.WARN, "JWT rejected: no account for sub " + uuid);
+                Logger.log(LogLevel.WARN, "JWT rejected: account");
                 return false;
             }
 
@@ -136,31 +133,30 @@ public class JWTService {
 
             // Validate iat (issued at): must be present and in the past
             if (!root.has("iat")) {
-                Logger.log(LogLevel.WARN, "JWT rejected: missing iat for " + uuid);
+                Logger.log(LogLevel.WARN, "JWT rejected: missing issue time");
                 return false;
             }
             Instant issuedAt = Instant.ofEpochSecond(root.get("iat").asLong());
             if (issuedAt.isAfter(now.plusSeconds(CLOCK_SKEW_SECONDS))) {
-                Logger.log(LogLevel.WARN, "JWT rejected: iat " + issuedAt + " is after server time " + now
-                        + " (client clock ahead by " + Duration.between(now, issuedAt).toSeconds() + "s) for " + uuid);
+                Logger.log(LogLevel.WARN, "JWT rejected: future issue time");
                 return false;
             }
 
             // Validate exp (expires at): must be present and in the future
             if (!root.has("exp")) {
-                Logger.log(LogLevel.WARN, "JWT rejected: missing exp for " + uuid);
+                Logger.log(LogLevel.WARN, "JWT rejected: missing expiry");
                 return false;
             }
             Instant expiresAt = Instant.ofEpochSecond(root.get("exp").asLong());
             if (expiresAt.isBefore(now)) {
-                Logger.log(LogLevel.WARN, "JWT rejected: exp " + expiresAt + " is before server time " + now + " for " + uuid);
+                Logger.log(LogLevel.WARN, "JWT rejected: expired");
                 return false;
             }
 
             // Reject tokens with unreasonably long validity
             Instant maxExpiry = now.plus(JWT_MAX_AGE, JWT_MAX_AGE_UNIT);
             if (expiresAt.isAfter(maxExpiry)) {
-                Logger.log(LogLevel.WARN, "JWT rejected: exp " + expiresAt + " is later than max validity " + maxExpiry + " for " + uuid);
+                Logger.log(LogLevel.WARN, "JWT rejected: excessive validity");
                 return false;
             }
 

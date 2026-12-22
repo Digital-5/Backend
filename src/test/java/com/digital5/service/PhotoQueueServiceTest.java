@@ -1,8 +1,11 @@
 package com.digital5.service;
 
+import com.digital5.data.models.ProtocolWire.MessageType;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.util.UUID;
@@ -16,6 +19,25 @@ import static org.junit.jupiter.api.Assertions.*;
         "D5_FIREBASE_PROJECT_ID=", "photo.queue.sweep-delay-ms=100"
 })
 class PhotoQueueServiceTest extends PhotoQueueFixture {
+    @Test
+    void onlyACommittedEnvelopeForTheBoundPairReleasesStagedBytes(
+            @Autowired ProtocolMessageService messages, @Autowired TransactionTemplate transactions) throws Exception {
+        queue.enable(actor(recipient));
+        queue.upload(actor(sender), recipient, FIXTURE_IDENTITY, id, bytes, hash, true);
+        var descriptor = envelope(recipient, MessageType.RATCHET);
+        denied(HttpStatus.NOT_FOUND, () -> messages.send(actor(recipient), descriptor, null, id));
+        denied(HttpStatus.NOT_FOUND, () -> messages.send(actor(sender), envelope(sender, MessageType.RATCHET), null, id));
+        transactions.executeWithoutResult(tx -> {
+            assertDoesNotThrow(() -> messages.send(actor(sender), descriptor, null, id));
+            tx.setRollbackOnly();
+        });
+        assertTrue(messages.pending(actor(recipient)).isEmpty());
+        denied(HttpStatus.NOT_FOUND, () -> queue.download(actor(recipient), id));
+        messages.send(actor(sender), descriptor, null, id);
+        assertArrayEquals(bytes, queue.download(actor(recipient), id));
+        queue.acknowledge(actor(recipient), id, receipt);
+    }
+
     @Test
     void idleQueueReclaimsExpiredCiphertextWithoutAClientRequest() throws Exception {
         queue.enable(actor(recipient));

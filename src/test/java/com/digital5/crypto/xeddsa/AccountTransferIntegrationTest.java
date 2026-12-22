@@ -2,11 +2,11 @@ package com.digital5.crypto.xeddsa;
 
 import com.digital5.exception.DigitalException;
 import com.digital5.service.PhotoQueueService;
+import com.digital5.service.PushNotifications;
 import com.digital5.repository.AccountRepository;
 import com.digital5.repository.AccountTransferRepository;
 import com.digital5.repository.KeysRepository;
 import com.digital5.repository.ProtocolDeviceRepository;
-import com.digital5.repository.ProtocolEnvelopeRepository;
 import com.digital5.repository.ProtocolOneTimeKeyRepository;
 import com.digital5.service.AccountTransferService;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyGenerationParameters;
@@ -20,6 +20,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -43,7 +44,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "server.address=127.0.0.1", "D5_FIREBASE_PROJECT_ID=", "text.queue.recipient-count=2", "text.queue.recipient-bytes=1024"
+})
 class AccountTransferIntegrationTest {
 
     private static final Base64.Encoder B64 = Base64.getEncoder();
@@ -58,12 +61,12 @@ class AccountTransferIntegrationTest {
     @Autowired private KeysRepository keys;
     @Autowired private ProtocolDeviceRepository devices;
     @Autowired private ProtocolOneTimeKeyRepository oneTimes;
-    @Autowired private ProtocolEnvelopeRepository envelopes;
     @Autowired private AccountTransferRepository transfers;
     @Autowired private org.springframework.transaction.support.TransactionTemplate transactions;
 
     @Autowired private JdbcTemplate jdbc;
     @Autowired private PhotoQueueService photos;
+    @MockitoBean private PushNotifications push;
 
     private Phone alice;
     private Phone bob;
@@ -87,22 +90,112 @@ class AccountTransferIntegrationTest {
     }
 
     private void delete(String id) {
-        {
-            // The lifecycle tests drain or expire every photo before cleanup.
-            jdbc.update("DELETE FROM photo_transfer WHERE ciphertext IS NULL AND (sender_id = ? OR recipient_id = ?)", id, id);
-            transfers.deleteById(id);
-            envelopes.deleteAllForRecipient(id);
-            envelopes.findAll().stream().filter(e -> e.getSenderUserId().equals(id)).forEach(envelopes::delete);
-            oneTimes.deleteAllForUser(id);
-            devices.deleteById(id);
-            keys.deleteById(id);
-            accounts.deleteById(id);
-        }
+        // The lifecycle tests drain or expire every photo before cleanup.
+        jdbc.update("DELETE FROM photo_transfer WHERE ciphertext IS NULL AND (sender_id = ? OR recipient_id = ?)", id, id);
+        jdbc.update("DELETE FROM protocol_envelope WHERE sender_user_id = ? OR recipient_user_id = ?", id, id);
+        transfers.deleteById(id);
+        oneTimes.deleteAllForUser(id);
+        devices.deleteById(id);
+        keys.deleteById(id);
+        accounts.deleteById(id);
+    }
+
+    private Map<String, Object> envelope(Phone recipient, int storedBytes) {
+        var body = new java.util.HashMap<>(message(recipient.userId(), recipient.identityKey()));
+        String json = new String(Base64.getDecoder().decode((String) body.get("content")), StandardCharsets.UTF_8);
+        // Valid trailing JSON whitespace lets the fixture hit the encoded storage boundary exactly.
+        body.put("content", B64.encodeToString((json + " ".repeat(storedBytes / 4 * 3 - json.length()))
+                .getBytes(StandardCharsets.UTF_8)));
+        return body;
+    }
+
+    @Test
+    void fetchingDoesNotReleaseBytesButRecipientAckDoes() throws Exception {
+        var half = envelope(alice, 512);
+        var first = read(send(post("messages", bob, half), 201));
+        assertEquals(first, read(send(get("messages", alice), 200)).get(0));
+        assertCode("INBOX_FULL", send(post("messages", bob, envelope(alice, 516)), 429));
+        var second = read(send(post("messages", bob, half), 201)); // Exact fit, even after the refusal.
+        String path = "messages/" + first.get("id").asLong();
+        send(endpoint(path, bob).DELETE().build(), 404);
+        assertCode("INBOX_FULL", send(post("messages", bob, half), 429));
+        send(endpoint(path, alice).DELETE().build(), 204);
+        var replacement = read(send(post("messages", bob, half), 201));
+        var queue = read(send(get("messages", alice), 200));
+        assertEquals(2, queue.size());
+        assertEquals(second, queue.get(0));
+        assertEquals(replacement, queue.get(1));
+    }
+
+    @Test
+    void concurrentSendersCompeteForOneSlotWithoutEvictingEarlierMail() throws Exception {
+        var other = registerPhone();
+        var small = envelope(alice, 320); // Three would fit the byte limit.
+        var first = read(send(post("messages", bob, small), 201));
+        var a = client.sendAsync(post("messages", bob, small), HttpResponse.BodyHandlers.ofString());
+        var b = client.sendAsync(post("messages", other, small), HttpResponse.BodyHandlers.ofString());
+        var responses = List.of(a.get(), b.get());
+        assertEquals(List.of(201, 429), responses.stream().map(HttpResponse::statusCode).sorted().toList());
+        assertCode("INBOX_FULL", responses.stream().filter(r -> r.statusCode() == 429).findFirst().orElseThrow().body());
+        var queue = read(send(get("messages", alice), 200));
+        assertEquals(2, queue.size());
+        assertEquals(first, queue.get(0));
+        send(post("messages", other, envelope(bob, 1024)), 201); // Separate recipient budget.
+    }
+
+    private String protectAliceAndAllowBob() throws Exception {
+        send(endpoint("delivery-grants/settings", alice).header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString("{\"protectedInbox\":true}")).build(), 200);
+        String grant = "delivery-grants/" + bob.userId();
+        send(endpoint(grant, alice).PUT(HttpRequest.BodyPublishers.noBody()).build(), 204);
+        return grant;
+    }
+
+    @Test
+    void fullInboxAcceptsTheSameOperationOnceAfterAnAck() throws Exception {
+        var filler = read(send(post("messages", bob, envelope(alice, 1024)), 201));
+        var waiting = retryPost(bob, envelope(alice, 512));
+        assertCode("INBOX_FULL", send(waiting, 429));
+        send(endpoint("messages/" + filler.path("id").asLong(), alice).DELETE().build(), 204);
+        var accepted = read(send(waiting, 201));
+        assertEquals(accepted, read(send(waiting, 201)));
+        var pending = read(send(get("messages", alice), 200));
+        assertEquals(1, pending.size());
+        assertEquals(accepted, pending.get(0));
+    }
+
+    @Test
+    void postAckReplayAtCapacityRequiresCurrentGrant() throws Exception {
+        String grant = protectAliceAndAllowBob();
+        var retry = retryPost(bob, envelope(alice, 512));
+        var original = read(send(retry, 201));
+        send(endpoint("messages/" + original.path("id").asLong(), alice).DELETE().build(), 204);
+        var filler = read(send(post("messages", bob, envelope(alice, 1024)), 201));
+        assertCode("INBOX_FULL", send(retryPost(bob, envelope(alice, 512)), 429));
+        assertEquals(original, read(send(retry, 201)));
+        send(endpoint(grant, alice).DELETE().build(), 204);
+        send(retry, 403);
+        var pending = read(send(get("messages", alice), 200));
+        assertEquals(1, pending.size());
+        assertEquals(filler, pending.get(0));
+        org.mockito.Mockito.verify(push, org.mockito.Mockito.times(2))
+                .afterMessageQueued(new PushNotifications.MessageQueued(alice.userId()));
+    }
+
+    private HttpRequest retryPost(Phone from, Map<String, ?> body) {
+        return endpoint("messages", from).header("Content-Type", "application/json")
+                .header("Idempotency-Key", UUID.randomUUID().toString())
+                .header("X-Message-Created-At", Long.toString(System.currentTimeMillis()))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body))).build();
     }
 
     @Test
     void movesAnAccountToANewPhone() throws Exception {
-        send(post("messages", bob, message(alice.userId(), alice.identityKey())), 201);
+        var empty = HttpRequest.BodyPublishers.noBody();
+        protectAliceAndAllowBob();
+        send(endpoint("delivery-grants/" + alice.userId(), bob).PUT(empty).build(), 204);
+        var retry = retryPost(bob, message(alice.userId(), alice.identityKey()));
+        send(retry, 201);
 
         // Old phone starts the transfer: the account is locked for everyone.
         JsonNode challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
@@ -143,12 +236,34 @@ class AccountTransferIntegrationTest {
         send(get("account/status", newPhone), 200);
         assertFalse(transfers.existsById(alice.userId()));
 
+        assertTrue(read(send(get("delivery-grants/settings", newPhone), 200)).get("protectedInbox").booleanValue());
+        assertFalse(read(send(get("delivery-grants/" + alice.userId(), bob), 200)).get("allowed").booleanValue());
+        send(get("keys/" + newPhone.userId() + "/1/bundle", bob), 403);
+        send(retry, 403); // The accepted and ACKed receipt does not outlive consent.
+        send(post("messages", bob, message(newPhone.userId(), newIdentityKey)), 403);
+        send(endpoint("delivery-grants/" + bob.userId(), newPhone).PUT(empty).build(), 204);
+
         // Bob still encrypts for the old key and is told to start a new session.
+        assertCode("IDENTITY_CHANGED", send(retry, 409)); // Nor does fresh consent revive the old pin.
         assertCode("IDENTITY_CHANGED", send(post("messages", bob, message(alice.userId(), alice.identityKey())), 409));
         JsonNode bundle = read(send(get("keys/" + alice.userId() + "/1/bundle", bob), 200));
         assertEquals(newIdentityKey, bundle.get("identityKey").asString());
         send(post("messages", bob, message(alice.userId(), newIdentityKey)), 201);
         send(post("messages", newPhone, message(bob.userId(), bob.identityKey())), 201);
+    }
+
+    @Test
+    void completionNeverPurgesUnexpectedMailAfterApproval() throws Exception {
+        JsonNode challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        Phone replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        send(post("account/transfer/approve", alice, approval(alice, challenge, replacement.identityKey(), alice.seed())), 204);
+        // Model a legacy writer that did not honor the lock. Even here completion must fail closed.
+        var content = message(alice.userId(), alice.identityKey()).get("content");
+        jdbc.update("INSERT INTO protocol_envelope (sender_user_id, recipient_user_id, type, content) VALUES (?, ?, 'RATCHET', ?)",
+                bob.userId(), alice.userId(), content);
+        assertCode("PENDING_MESSAGES", send(postAnonymous("account/transfer/complete", keyUpload(replacement.identity())), 409));
+        send(endpoint("account/transfer", alice).DELETE().build(), 204);
+        assertEquals(content, read(send(get("messages", alice), 200)).get(0).path("content").asString());
     }
 
     @Test
@@ -196,9 +311,99 @@ class AccountTransferIntegrationTest {
                 .PUT(HttpRequest.BodyPublishers.ofByteArray(new byte[]{42})).build();
     }
 
+    private HttpRequest stagedUpload(Phone from, Phone to, UUID id) {
+        return HttpRequest.newBuilder(upload(from, to, id), (name, value) -> true)
+                .header("X-Photo-Staged", "true").build();
+    }
+
+    private HttpRequest descriptor(Phone from, Phone to, UUID id) {
+        var request = post("messages", from, message(to.userId(), to.identityKey()));
+        return HttpRequest.newBuilder(request, (name, value) -> true)
+                .header("X-Photo-Transfer-Id", id.toString()).build();
+    }
+
     private void receipt(Phone phone, UUID id, int status) throws Exception {
         send(endpoint("photos/" + id + "/receipt", phone).header("Content-Type", "application/json")
                 .PUT(HttpRequest.BodyPublishers.ofString("{\"receipt\":\"" + PHOTO_PROOF + "\"}")).build(), status);
+    }
+
+    @Test
+    void refusedDescriptorDoesNotBlockAMoveAndOnlyCompletionReclaimsBothDirections() throws Exception {
+        long initialUsage = photoUsage();
+        String grant = protectAliceAndAllowBob();
+        enablePhotos(alice, 204);
+        enablePhotos(bob, 204);
+        UUID incoming = UUID.randomUUID(), outgoing = UUID.randomUUID();
+        var queued = read(send(stagedUpload(bob, alice, incoming), 200));
+        assertEquals("QUEUED", queued.path("state").asString());
+        assertEquals(queued, read(send(upload(bob, alice, incoming), 200))); // Cannot unstage by retrying PUT.
+        send(stagedUpload(alice, bob, outgoing), 200);
+
+        var filler = read(send(post("messages", bob, envelope(alice, 1024)), 201));
+        var request = descriptor(bob, alice, incoming);
+        assertCode("INBOX_FULL", send(request, 429));
+        send(endpoint("messages/" + filler.path("id").asLong(), alice).DELETE().build(), 204);
+        send(endpoint(grant, alice).DELETE().build(), 204);
+        send(request, 403);
+        send(endpoint("photos/" + incoming, alice).GET().build(), 404);
+        receipt(alice, incoming, 404);
+
+        var challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        Phone replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        send(post("account/transfer/approve", alice, approval(alice, challenge, replacement.identityKey(), alice.seed())), 204);
+        assertEquals(initialUsage + 2, photoUsage());
+        send(postAnonymous("account/transfer/complete", keyUpload(replacement.identity())), 200);
+        assertEquals(initialUsage, photoUsage());
+        assertEquals("EXPIRED", read(send(get("photos/" + incoming + "/status", bob), 200)).path("state").asString());
+        send(endpoint(grant, replacement).PUT(HttpRequest.BodyPublishers.noBody()).build(), 204);
+        send(descriptor(bob, replacement, incoming), 404);
+        send(descriptor(replacement, bob, outgoing), 404);
+    }
+
+    @Test
+    void acceptedDescriptorSurvivesRetriesAndRevocationAndStillRequiresAReceiptToMove() throws Exception {
+        String grant = protectAliceAndAllowBob();
+        enablePhotos(alice, 204);
+        UUID transfer = UUID.randomUUID();
+        var upload = stagedUpload(bob, alice, transfer);
+        var queued = read(send(upload, 200));
+        var request = descriptor(bob, alice, transfer);
+        var accepted = read(send(request, 201));
+        send(request, 201); // Lost descriptor response.
+        send(endpoint(grant, alice).DELETE().build(), 204);
+        send(request, 403);
+        assertEquals(queued, read(send(upload, 200))); // Cannot re-stage an accepted photo.
+        var inbox = read(send(get("messages", alice), 200));
+        assertEquals(accepted, inbox.get(0));
+        for (var mail : inbox) send(endpoint("messages/" + mail.path("id").asLong(), alice).DELETE().build(), 204);
+
+        var challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        Phone replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        var approve = post("account/transfer/approve", alice, approval(alice, challenge, replacement.identityKey(), alice.seed()));
+        assertCode("PENDING_MESSAGES", send(approve, 409));
+        send(endpoint("photos/" + transfer, alice).GET().build(), 200);
+        receipt(alice, transfer, 204);
+        send(approve, 204);
+    }
+
+    @Test
+    void upgradedClientsCanSendDescriptorsForLegacyAndExpiredUploadsWithoutRestoringBytes() throws Exception {
+        long initialUsage = photoUsage();
+        UUID legacy = UUID.randomUUID(), expired = UUID.randomUUID();
+        enablePhotos(alice, 204);
+        send(upload(bob, alice, legacy), 200);
+        send(stagedUpload(bob, alice, legacy), 200);
+        send(endpoint("photos/" + legacy, alice).GET().build(), 200);
+        send(descriptor(bob, alice, legacy), 201);
+        receipt(alice, legacy, 204);
+
+        send(stagedUpload(bob, alice, expired), 200);
+        jdbc.update("UPDATE photo_transfer SET expires_at = 0 WHERE transfer_id = ?", expired);
+        assertEquals("EXPIRED", read(send(get("photos/" + expired + "/status", bob), 200)).path("state").asString());
+        send(endpoint("photos/" + expired, alice).GET().build(), 404);
+        send(descriptor(bob, alice, expired), 201);
+        send(endpoint("photos/" + expired, alice).GET().build(), 410);
+        assertEquals(initialUsage, photoUsage());
     }
 
     @Test
