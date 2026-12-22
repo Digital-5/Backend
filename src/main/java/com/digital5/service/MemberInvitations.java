@@ -24,7 +24,6 @@ public class MemberInvitations {
     private final AccountAccessPolicy access;
     private final JdbcTemplate jdbc;
     private final DatabaseClock clock;
-    private final SignupUrl signup;
 
     public Invite issue(String userId) throws DigitalException {
         requireInviter(userId);
@@ -37,7 +36,7 @@ public class MemberInvitations {
         long expiresAt = clock.now() + LIFETIME;
         jdbc.update("INSERT INTO member_invite (code_digest, revocation_digest, expires_at) VALUES (?, ?, ?)",
                 InviteSecrets.digest(code), InviteSecrets.digest(secret), expiresAt);
-        return new Invite(signup.value() + "#invite=" + code, expiresAt, secret);
+        return new Invite(code, expiresAt, secret);
     }
 
     public void revoke(String userId, String revocationSecret) throws DigitalException {

@@ -35,7 +35,6 @@ class MemberInvitationsTest {
     private static final long NOW = 1_800_000_000_000L;
     @Autowired MemberInvitations invitations;
     @Autowired JdbcTemplate jdbc;
-    @Autowired SignupUrl signup;
     @Autowired TransactionTemplate transactions;
     @MockitoBean DatabaseClock clock;
     private String member;
@@ -55,19 +54,14 @@ class MemberInvitationsTest {
         return id;
     }
 
-    private String code(Invite invite) {
-        String prefix = signup.value() + "#invite=";
-        assertTrue(invite.inviteUrl().startsWith(prefix));
-        return invite.inviteUrl().substring(prefix.length());
-    }
-
     @Test
     void onlyDigestsAreStoredAndExpiryIsExclusiveEvenBeforeCleanup() throws Exception {
         Invite invite = invitations.issue(member);
-        String code = code(invite);
-        assertFalse(code.equals(invite.revocationSecret()));
+        assertFalse(invite.inviteCode().equals(invite.revocationSecret()));
+        assertFalse(invite.toString().contains(invite.inviteCode()));
+        assertFalse(invite.toString().contains(invite.revocationSecret()));
         assertEquals(NOW + Duration.ofDays(7).toMillis(), invite.expiresAt());
-        String digest = InviteSecrets.codeDigest(code);
+        String digest = InviteSecrets.codeDigest(invite.inviteCode());
         assertEquals(1, jdbc.queryForObject("""
                 SELECT COUNT(*) FROM member_invite WHERE code_digest = ? AND revocation_digest = ? AND expires_at = ?
                 """, Integer.class, digest, InviteSecrets.codeDigest(invite.revocationSecret()), invite.expiresAt()));
@@ -78,7 +72,7 @@ class MemberInvitationsTest {
         invitations.purgeExpired();
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM member_invite", Integer.class));
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM invite_rate_limit", Integer.class));
-        assertEquals("OK", redeem(InviteSecrets.codeDigest(code(fresh))));
+        assertEquals("OK", redeem(InviteSecrets.codeDigest(fresh.inviteCode())));
     }
 
     @Test
@@ -92,7 +86,7 @@ class MemberInvitationsTest {
         assertIneligible(invite);
         jdbc.update("DELETE FROM account WHERE uuid = ?", member);
         assertIneligible(invite);
-        assertEquals("OK", redeem(InviteSecrets.codeDigest(code(invite))));
+        assertEquals("OK", redeem(InviteSecrets.codeDigest(invite.inviteCode())));
     }
 
     private void assertIneligible(Invite invite) {
@@ -108,17 +102,17 @@ class MemberInvitationsTest {
         invitations.revoke(other, null);
         invitations.revoke(other, "invalid");
         invitations.revoke(other, InviteSecrets.generate());
-        invitations.revoke(other, code(invite));
+        invitations.revoke(other, invite.inviteCode());
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM member_invite", Integer.class));
         invitations.revoke(other, invite.revocationSecret());
         invitations.revoke(other, invite.revocationSecret());
-        assertEquals("INVITE_INVALID", redeem(InviteSecrets.codeDigest(code(invite))));
+        assertEquals("INVITE_INVALID", redeem(InviteSecrets.codeDigest(invite.inviteCode())));
     }
 
     @Test
     void rollbackPreservesTheInviteAndOnlyOneConcurrentTransactionCanConsumeIt() throws Exception {
         Invite invite = invitations.issue(member);
-        String digest = InviteSecrets.codeDigest(code(invite));
+        String digest = InviteSecrets.codeDigest(invite.inviteCode());
         when(clock.now()).thenReturn(invite.expiresAt() - 1);
         transactions.executeWithoutResult(status -> {
             assertDoesNotThrow(() -> invitations.redeem(digest));

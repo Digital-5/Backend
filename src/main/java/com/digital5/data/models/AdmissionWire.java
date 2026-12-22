@@ -8,7 +8,7 @@ public final class AdmissionWire {
     public record Access(short status, boolean canUseApp, boolean canClaimInvite, boolean canInvite, Mode mode) {}
 
     // MVC diagnostics can format request and response objects via toString().
-    public record Invite(String inviteUrl, long expiresAt, String revocationSecret) {
+    public record Invite(String inviteCode, long expiresAt, String revocationSecret) {
         @Override public String toString() { return "Invite[redacted]"; }
     }
     public record Claim(String inviteCode) {

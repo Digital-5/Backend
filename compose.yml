@@ -23,7 +23,6 @@ services:
       DB_URL: jdbc:postgresql://db:5432/digital
       DB_USER: ${DB_USER:?DB_USER is required}
       DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
-      D5_APP_SIGNUP_URL: ${D5_APP_SIGNUP_URL:?D5_APP_SIGNUP_URL is required}
     depends_on:
       db:
         condition: service_healthy

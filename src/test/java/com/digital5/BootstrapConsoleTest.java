@@ -1,7 +1,6 @@
 package com.digital5;
 
 import com.digital5.service.BootstrapService;
-import com.digital5.service.SignupUrl;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -19,16 +18,7 @@ import static org.mockito.Mockito.*;
 class BootstrapConsoleTest {
     private final Console terminal = mock(Console.class);
     private final BootstrapService bootstrap = mock(BootstrapService.class);
-    private final SignupUrl url = new SignupUrl("https://app.example.invalid/signup");
-    private final BootstrapConsole console = new BootstrapConsole(bootstrap, url);
-
-    @Test
-    void setupUrlCannotEmbedCredentialsQueryOrFragment() {
-        for (String value : new String[]{"http://example.invalid", "https://user@example.invalid",
-                "https://example.invalid/signup?code=x", "https://example.invalid/#invite=x", "/signup"}) {
-            assertThrows(IllegalArgumentException.class, () -> new SignupUrl(value));
-        }
-    }
+    private final BootstrapConsole console = new BootstrapConsole(bootstrap);
 
     @Test
     void manualCommandRequiresAnInteractiveTerminalAndTakesNoValues() {
@@ -65,7 +55,7 @@ class BootstrapConsoleTest {
 
     @Test
     @ExtendWith(OutputCaptureExtension.class)
-    void onlyTheConfirmedWinnerDisplaysSeparateFieldsOnce(CapturedOutput output) {
+    void onlyTheConfirmedWinnerDisplaysTheCodeOnItsOwnLineOnce(CapturedOutput output) {
         var fixture = new BootstrapService.Starter("placeholder", 1_800_000_000_123L);
         when(bootstrap.status()).thenReturn(PENDING, ACTIVE);
         when(terminal.readLine(anyString())).thenReturn("PRIVATE");
@@ -76,8 +66,8 @@ class BootstrapConsoleTest {
         var order = inOrder(terminal, bootstrap);
         order.verify(terminal).readLine(contains("private, unrecorded local terminal"));
         order.verify(bootstrap).issue(false);
-        order.verify(terminal).printf(contains("%s%nOne-time code: %s%n"), eq(url.value()),
-                eq(fixture.code()), eq(Instant.ofEpochMilli(fixture.expiresAt())));
+        order.verify(terminal).printf("One-time code:%n%s%nExpires (UTC): %s%n",
+                fixture.code(), Instant.ofEpochMilli(fixture.expiresAt()));
         verifyNoMoreInteractions(terminal);
         assertFalse(output.getAll().contains(fixture.code()));
     }

@@ -39,6 +39,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -441,11 +442,15 @@ class AccountTransferIntegrationTest {
     }
 
     private static String codeFrom(JsonNode invite) {
-        assertTrue(invite.hasNonNull("revocationSecret"));
+        assertEquals(Set.of("inviteCode", "expiresAt", "revocationSecret"), invite.propertyNames());
+        assertTrue(invite.get("inviteCode").isString());
+        assertTrue(invite.get("revocationSecret").isString());
+        assertTrue(invite.get("expiresAt").isIntegralNumber());
         assertTrue(invite.get("expiresAt").asLong() > System.currentTimeMillis());
-        var fragment = URI.create(invite.get("inviteUrl").asString()).getRawFragment();
-        assertTrue(fragment.startsWith("invite="));
-        return fragment.substring("invite=".length());
+        String code = invite.get("inviteCode").asString();
+        assertTrue(code.matches("[A-Za-z0-9_-]{43}"));
+        assertFalse(code.equals(invite.get("revocationSecret").asString()));
+        return code;
     }
 
     private Phone registerPhone(String code) throws Exception {

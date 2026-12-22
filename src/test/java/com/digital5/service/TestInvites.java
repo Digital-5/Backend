@@ -6,7 +6,6 @@ import com.digital5.exception.DigitalException;
 import com.digital5.repository.AccountRepository;
 import lombok.RequiredArgsConstructor;
 
-import java.net.URI;
 import java.util.UUID;
 
 @RequiredArgsConstructor
@@ -23,8 +22,7 @@ public class TestInvites {
         String id = UUID.randomUUID().toString();
         accounts.saveAndFlush(new AccountEntity(id, id, AccountStatus.VERIFIED.toShort(), 1));
         try {
-            String url = invitations.issue(id).inviteUrl();
-            return URI.create(url).getRawFragment().substring("invite=".length());
+            return invitations.issue(id).inviteCode();
         } finally {
             accounts.deleteById(id);
         }

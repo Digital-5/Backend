@@ -1,7 +1,6 @@
 package com.digital5;
 
 import com.digital5.service.BootstrapService;
-import com.digital5.service.SignupUrl;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -20,7 +19,6 @@ final class BootstrapConsole {
             "CI", "GITHUB_ACTIONS", "GITLAB_CI", "JENKINS_URL", "TEAMCITY_VERSION", "TF_BUILD",
             "BUILDKITE", "CIRCLECI", "CODEBUILD_BUILD_ID", "SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT", "ASCIINEMA_REC");
     private final BootstrapService bootstrap;
-    private final SignupUrl signupUrl;
 
     static Console localTerminal(Console terminal, Map<String, String> environment) {
         // On newer JDKs System.console() alone may not guarantee a non-redirected terminal.
@@ -52,8 +50,8 @@ final class BootstrapConsole {
                 return false;
             }
             var starter = issued.get();
-            terminal.printf("Signup URL: %s%nOne-time code: %s%nExpires (UTC): %s%n",
-                    signupUrl.value(), starter.code(), Instant.ofEpochMilli(starter.expiresAt()));
+            terminal.printf("One-time code:%n%s%nExpires (UTC): %s%n",
+                    starter.code(), Instant.ofEpochMilli(starter.expiresAt()));
             return true;
         } catch (IOError unavailable) {
             instructions();

@@ -16,10 +16,8 @@ To run those locally, set `D5_PHOTO_PG_BIN`
 to a PostgreSQL bin directory containing `initdb` and `pg_ctl` and run as a non-root user.
 Those tests start their own private clusters, never an existing service.
 
-For a fresh database, use Docker Compose v2 with `--wait`. Set `DB_USER`,
-`DB_PASSWORD` and `D5_APP_SIGNUP_URL` in the environment. The URL must be the
-public HTTPS **app signup page**, not the API, with no credentials, query or
-fragment. [Upgrade existing data](#upgrade-an-existing-database) first.
+For a fresh database, use Docker Compose v2 with `--wait` and set `DB_USER` and
+`DB_PASSWORD` in the environment. [Upgrade existing data](#upgrade-an-existing-database) first.
 
 ```sh
 docker compose build app
@@ -45,9 +43,9 @@ docker compose exec app java -jar app.jar --setup
 Outside Compose, run `java -jar target/Backend-0.0.1-SNAPSHOT.jar --setup`
 with the same configuration as the running server. Do not pipe, record or
 redirect the session. Confirm with `PRIVATE` only if the terminal is safe.
-The console shows the public signup URL, a **separate one-time code** and its
-UTC expiry once. Open the URL in a compatible app and enter the code within
-15 minutes. Opening the URL alone grants nothing.
+The console shows a **one-time code** on its own line and its UTC expiry.
+Open signup in the app and paste just the code within 15 minutes. No website
+or redirect is needed.
 
 Only a digest and expiry are stored. If the display is lost, wait for expiry
 and rerun `--setup`. An active code cannot be printed again or renewed, and
@@ -70,9 +68,10 @@ All paths below use the `/api/v1` prefix. Send JSON request bodies and use
 - `POST /account/claim-invite` takes `{inviteCode}` from an eligible signed-in
   pending account. Success (`204`) preserves its UUID and keys. After a lost
   response check access before retrying. Phone transfers need no new invite.
-- `POST /account/invites` returns `{inviteUrl, expiresAt, revocationSecret}` once.
-  Share only the private link (`#invite=<code>`). It is single-use and expires
-  in seven days; `expiresAt` is in epoch milliseconds.
+- `POST /account/invites` returns `{inviteCode, expiresAt, revocationSecret}` once.
+  Share only `inviteCode`. The recipient pastes it directly into signup or the
+  existing-account claim screen. Each code works once and expires in seven
+  days; `expiresAt` is in epoch milliseconds.
 - `POST /account/invites/revoke` takes `{revocationSecret}`. It cancels an unused
   invitation and returns `204` even if the invitation no longer exists.
 - `POST /account/add_onetimes` stores legacy one-time keys and returns the record UUID.
@@ -86,7 +85,7 @@ invalid or spent code on a new attempt returns `400 INVITE_INVALID`.
 Only active verified members can issue or revoke invites. Keep the separate
 cancellation secret private. There is no issuer or recipient on the invitation,
 no list and no redemption report. A sharing channel can still identify people.
-Keep codes, links, cancellation secrets and request/response bodies out of logs.
+Keep codes, cancellation secrets and request/response bodies out of logs.
 Issuance is limited to 10 per member per hour; registration and claim attempts
 share 60 per minute per connection address (`429 INVITE_RATE_LIMITED`). Clients
 behind one proxy may share a bucket. `403 ACCOUNT_INACTIVE` means refresh
@@ -211,7 +210,7 @@ For an individual suspension use `\prompt 'Account UUID: ' member_id` in
 `psql`, then `UPDATE account SET suspended = TRUE WHERE uuid = :'member_id' AND status <> 2;`.
 Check that exactly one row changed. Use `FALSE` to lift it. The previous status,
 keys and queued data are preserved. Suspension stops new invitations but cannot
-identify or cancel anonymous links already shared.
+identify or cancel anonymous codes already shared.
 
 For rollback, keep traffic closed until a compatible build enforces admission
 and suspensions. Restore a verified backup to a separate database if needed;
@@ -225,8 +224,7 @@ tests. Production is deployed by hand on the server, from a checkout of the comm
 to deploy:
 
 1. Copy `Dockerfile`, `compose.yml`, `pom.xml`, `mvnw`, `.mvn/` and `src/` into the
-   deployment directory. Keep the server-only `.env` (`DB_USER`, `DB_PASSWORD`,
-   `D5_APP_SIGNUP_URL`) and
+   deployment directory. Keep the server-only `.env` (`DB_USER`, `DB_PASSWORD`) and
    `compose.override.yml` there.
 2. Run `docker compose build app`, then `docker compose up -d --no-build --wait app`,
    which waits for the readiness healthcheck.
