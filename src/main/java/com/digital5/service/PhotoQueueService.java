@@ -26,10 +26,15 @@ public class PhotoQueueService {
     private final JdbcTemplate jdbc;
     private final PhotoQueueStorage storage;
     private final TransferLock transfers;
+    private final DatabaseClock clock;
+    private final AccountAccessPolicy access;
 
-    public PhotoQueueService(JdbcTemplate jdbc, Environment config, TransferLock transfers) {
+    public PhotoQueueService(JdbcTemplate jdbc, Environment config, TransferLock transfers, DatabaseClock clock,
+                             AccountAccessPolicy access) {
         this.transfers = transfers;
         this.jdbc = jdbc;
+        this.clock = clock;
+        this.access = access;
         storage = new PhotoQueueStorage(jdbc, config);
     }
 
@@ -39,6 +44,7 @@ public class PhotoQueueService {
     private record RecipientDevice(String identityKey, boolean enabled) {}
     private record Proof(String hash, int pendingBytes) {}
     private record Payload(long expiresAt, byte[] bytes) {}
+    private record LockedAccount(long generation, short status, boolean suspended, boolean legacyPending) {}
 
     public void enable(AccountEntity actor) throws DigitalException {
         String user = actor.getUuid();
@@ -63,9 +69,9 @@ public class PhotoQueueService {
         long recipientGeneration;
         if (sender.compareTo(recipient) <= 0) {
             lockActor(actor);
-            recipientGeneration = sender.equals(recipient) ? actor.getPhotoGeneration() : lockGeneration(recipient);
+            recipientGeneration = sender.equals(recipient) ? actor.getPhotoGeneration() : lockGeneration(recipient, false);
         } else {
-            recipientGeneration = lockGeneration(recipient);
+            recipientGeneration = lockGeneration(recipient, false);
             lockActor(actor);
         }
         transfers.requireUnlocked(sender, recipient);
@@ -75,7 +81,7 @@ public class PhotoQueueService {
                 .stream().findFirst().orElseThrow(PhotoQueueService::notFound);
         ProtocolEncoding.requireRecipientIdentity(recipientIdentityKey, device.identityKey());
         long pending = storage.lockUsage();
-        long now = storage.now(); // One as-of instant for expiry, admission and the new deadline.
+        long now = clock.now(); // One as-of instant for expiry, admission and the new deadline.
         pending -= storage.reclaimExpired(now);
         var existing = jdbc.query("""
                 SELECT sender_id, recipient_id, ciphertext_hash, receipt_hash, expires_at, state, receipt,
@@ -104,13 +110,19 @@ public class PhotoQueueService {
         return new Status(deadline, "QUEUED", null);
     }
 
-    private long lockGeneration(String user) throws DigitalException {
-        return jdbc.query("SELECT photo_generation FROM account WHERE uuid = ? FOR UPDATE",
-                (rs, n) -> rs.getLong(1), user).stream().findFirst().orElseThrow(PhotoQueueService::notFound);
+    private long lockGeneration(String user, boolean actor) throws DigitalException {
+        var account = jdbc.query("""
+                SELECT photo_generation, status, suspended, legacy_pending FROM account WHERE uuid = ? FOR UPDATE
+                """, (rs, n) -> new LockedAccount(rs.getLong(1), rs.getShort(2), rs.getBoolean(3), rs.getBoolean(4)),
+                user).stream().findFirst().orElseThrow(PhotoQueueService::notFound);
+        if (!access.canUseApp(account.status(), account.suspended(), account.legacyPending())) {
+            throw actor ? AccountAccessPolicy.denied() : notFound();
+        }
+        return account.generation();
     }
 
     private void lockActor(AccountEntity actor) throws DigitalException {
-        if (lockGeneration(actor.getUuid()) != actor.getPhotoGeneration()) {
+        if (lockGeneration(actor.getUuid(), true) != actor.getPhotoGeneration()) {
             throw new DigitalException(HttpStatus.UNAUTHORIZED, "Photo authorization is no longer current.");
         }
     }
@@ -118,7 +130,7 @@ public class PhotoQueueService {
     public Status status(AccountEntity sender, UUID transfer) throws DigitalException {
         lockActor(sender);
         Status status = senderStatus(sender, transfer);
-        if (status.state.equals("QUEUED") && storage.now() >= status.expiresAt) {
+        if (status.state.equals("QUEUED") && clock.now() >= status.expiresAt) {
             reclaimExpired();
             return senderStatus(sender, transfer); // A valid concurrent receipt may have won the lock.
         }
@@ -143,7 +155,7 @@ public class PhotoQueueService {
                 (rs, n) -> new Payload(rs.getLong(1), rs.getBytes(2)), transfer, recipient.getUuid(), recipient.getPhotoGeneration())
                 .stream().findFirst().orElseThrow(PhotoQueueService::notFound);
         if (payload.bytes != null) {
-            if (storage.now() < payload.expiresAt) return payload.bytes;
+            if (clock.now() < payload.expiresAt) return payload.bytes;
             reclaimExpired();
         }
         // Commit any housekeeping even though the request is denied (checked DigitalException).
@@ -177,7 +189,7 @@ public class PhotoQueueService {
 
     void reclaimExpired() {
         storage.lockUsage();
-        storage.reclaimExpired(storage.now());
+        storage.reclaimExpired(clock.now());
     }
 
     private static byte[] sha256(byte[] bytes) {

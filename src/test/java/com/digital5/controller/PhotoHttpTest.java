@@ -246,7 +246,7 @@ class PhotoHttpTest {
 
     private String account() throws Exception {
         String id = UUID.randomUUID().toString();
-        var authenticated = accounts.save(new AccountEntity(id, id.substring(0, 12), (short) 0, 1L));
+        var authenticated = accounts.save(new AccountEntity(id, id.substring(0, 12), (short) 1, 1L));
         var keys = new KeyUpload(FIXTURE_IDENTITY, new SignedEcPreKey(1L, "ec", "sig"),
                 new KemPreKey(1L, "kem", "sig", true), List.of(), List.of());
         devices.save(new ProtocolDevice(id, keys));

@@ -10,9 +10,47 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FlywayMigrationTest {
+
+    @Test
+    void onlyExistingPendingAccountsCanClaimAndUpgradeNeverReopensBootstrap() {
+        try (var dataSource = database("invite_upgrade")) {
+            var jdbc = new JdbcTemplate(dataSource);
+            Flyway.configure().dataSource(dataSource).target("7").load().migrate();
+            jdbc.update("""
+                    INSERT INTO account (uuid, username, status, created_at)
+                    VALUES ('01', 'pending', 0, 1), ('02', 'verified', 1, 1), ('03', 'deleted', 2, 1)
+                    """);
+            var flyway = Flyway.configure().dataSource(dataSource).load();
+            flyway.migrate();
+            jdbc.update("INSERT INTO account (uuid, username, status, created_at) VALUES ('04', 'later', 0, 1)");
+            assertEquals(List.of("01"), jdbc.queryForList("SELECT uuid FROM account WHERE legacy_pending", String.class));
+            assertEquals(List.of(0, 1, 2, 0), jdbc.queryForList("SELECT status FROM account ORDER BY uuid", Integer.class));
+            var original = jdbc.queryForMap("SELECT * FROM admission_state");
+            assertTrue((boolean) original.get("bootstrap_sealed"));
+            assertTrue((long) original.get("grace_until") > (long) original.get("cutover_at"));
+            jdbc.update("DELETE FROM account");
+            flyway.migrate();
+            assertEquals(original, jdbc.queryForMap("SELECT * FROM admission_state"));
+        }
+    }
+
+    @Test
+    void emptyInstallationStartsWithoutGraceOrAnUndisplayedCode() {
+        try (var dataSource = database("invite_fresh")) {
+            Flyway.configure().dataSource(dataSource).load().migrate();
+            var jdbc = new JdbcTemplate(dataSource);
+            assertFalse(jdbc.queryForObject("SELECT bootstrap_sealed FROM admission_state", Boolean.class));
+            assertEquals(1, jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM admission_state WHERE grace_until <= cutover_at
+                        AND bootstrap_digest IS NULL AND bootstrap_expires_at IS NULL
+                    """, Integer.class));
+        }
+    }
 
     @Test
     void upgradePreservesExistingKeysAndAllowsFullLengthKemKeys() {

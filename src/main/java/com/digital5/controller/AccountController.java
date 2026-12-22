@@ -1,12 +1,19 @@
 package com.digital5.controller;
 
+import com.digital5.data.models.AdmissionWire.Access;
+import com.digital5.data.models.AdmissionWire.Claim;
+import com.digital5.data.models.AdmissionWire.Invite;
+import com.digital5.data.models.AdmissionWire.Revoke;
 import com.digital5.data.models.OneTimeKeyModel;
 import com.digital5.data.models.ProtocolWire.AccountName;
 import com.digital5.entity.AccountEntity;
 import com.digital5.exception.DigitalException;
 import com.digital5.data.models.RegisterModel;
+import com.digital5.service.AccountAccessPolicy;
 import com.digital5.service.AccountService;
+import com.digital5.service.MemberInvitations;
 import com.digital5.service.PushNotifications;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.NotBlank;
@@ -16,7 +23,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 
 @AllArgsConstructor
@@ -25,6 +31,8 @@ import org.springframework.web.bind.annotation.*;
 public class AccountController {
 
     private AccountService accountService;
+    private AccountAccessPolicy access;
+    private MemberInvitations invitations;
     private PushNotifications pushes;
 
     public record PushToken(@NotBlank @Size(max = 512) @Pattern(regexp = "[A-Za-z0-9_:\\-]+") String token) {}
@@ -37,9 +45,30 @@ public class AccountController {
     }
 
     @PostMapping("/register")
-    public ResponseEntity<String> requestAccess(@Valid @RequestBody RegisterModel registerModel) throws DigitalException {
+    public ResponseEntity<String> requestAccess(@Valid @RequestBody RegisterModel registerModel,
+                                                HttpServletRequest request) throws DigitalException {
+        invitations.limitRedemption(request.getRemoteAddr());
         String uuid = accountService.registerNewUser(registerModel);
-        return ResponseEntity.ok(uuid);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(uuid);
+    }
+
+    @PostMapping("/invites")
+    public ResponseEntity<Invite> invite(@AuthenticationPrincipal AccountEntity account) throws DigitalException {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(invitations.issue(account.getUuid()));
+    }
+
+    @PostMapping("/invites/revoke")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void revoke(@AuthenticationPrincipal AccountEntity account, @RequestBody Revoke body) throws DigitalException {
+        invitations.revoke(account.getUuid(), body.revocationSecret());
+    }
+
+    @PostMapping("/claim-invite")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void claim(@AuthenticationPrincipal AccountEntity account, @RequestBody Claim body,
+                      HttpServletRequest request) throws DigitalException {
+        invitations.limitRedemption(request.getRemoteAddr());
+        accountService.claimInvite(account.getUuid(), body.inviteCode());
     }
 
     @GetMapping("/lookup")
@@ -51,25 +80,19 @@ public class AccountController {
     }
 
     @GetMapping("/status")
-    public ResponseEntity<String> viewStatus() throws DigitalException {
-        AccountEntity account = (AccountEntity) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+    public ResponseEntity<String> viewStatus(@AuthenticationPrincipal AccountEntity account) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(Short.toString(access.describe(account).status()));
+    }
 
-        if (account != null) {
-            return ResponseEntity.ok(String.valueOf(account.getStatus()));
-        }else {
-            throw new DigitalException(HttpStatus.UNAUTHORIZED, "Unauthorized");
-        }
+    @GetMapping("/access")
+    public ResponseEntity<Access> access(@AuthenticationPrincipal AccountEntity account) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(access.describe(account));
     }
 
     @PostMapping("/add_onetimes")
-    public ResponseEntity<String> addOneTimes(@RequestBody OneTimeKeyModel oneTimeKeyModel) throws DigitalException {
-        AccountEntity account = (AccountEntity) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
-
-        if (account != null) {
-            String responseUUID = accountService.addNewOneTimeKeys(account, oneTimeKeyModel);
-            return ResponseEntity.ok(responseUUID);
-        }else {
-            throw new DigitalException(HttpStatus.UNAUTHORIZED, "Unauthorized");
-        }
+    public ResponseEntity<String> addOneTimes(@AuthenticationPrincipal AccountEntity account,
+                                              @RequestBody OneTimeKeyModel oneTimeKeyModel) throws DigitalException {
+        return ResponseEntity.ok(accountService.addNewOneTimeKeys(account, oneTimeKeyModel));
     }
 }

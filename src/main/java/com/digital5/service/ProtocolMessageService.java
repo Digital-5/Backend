@@ -40,6 +40,7 @@ public class ProtocolMessageService {
     private final AccountRepository accounts;
     private final ApplicationEventPublisher events;
     private final TransferLock transferLock;
+    private final AccountAccessPolicy access;
 
     public static final String IDENTITY_CHANGED = "IDENTITY_CHANGED";
 
@@ -73,6 +74,7 @@ public class ProtocolMessageService {
 
     @Transactional
     public void acknowledge(String recipientId, long id) throws DigitalException {
+        access.requireUse(accounts.lockByUuid(recipientId).orElseThrow(ProtocolMessageService::deviceNotFound));
         if (envelopes.acknowledge(id, recipientId) == 0) {
             throw new DigitalException(HttpStatus.NOT_FOUND, "Envelope not found.");
         }
@@ -144,14 +146,15 @@ public class ProtocolMessageService {
         }
     }
 
-    private void lockAccounts(String first, String second) throws DigitalException {
+    private void lockAccounts(String sender, String recipient) throws DigitalException {
         // Always lock in the same order to avoid deadlocks between two senders.
-        String low = first.compareTo(second) <= 0 ? first : second;
-        String high = low.equals(first) ? second : first;
-        accounts.lockByUuid(low).orElseThrow(ProtocolMessageService::deviceNotFound);
-        if (!high.equals(low)) {
-            accounts.lockByUuid(high).orElseThrow(ProtocolMessageService::deviceNotFound);
-        }
+        boolean senderFirst = sender.compareTo(recipient) <= 0;
+        var first = accounts.lockByUuid(senderFirst ? sender : recipient)
+                .orElseThrow(ProtocolMessageService::deviceNotFound);
+        var second = sender.equals(recipient) ? first : accounts.lockByUuid(senderFirst ? recipient : sender)
+                .orElseThrow(ProtocolMessageService::deviceNotFound);
+        access.requireUse(senderFirst ? first : second);
+        if (!access.canUseApp(senderFirst ? second : first)) throw deviceNotFound();
     }
 
     private static DigitalException deviceNotFound() {

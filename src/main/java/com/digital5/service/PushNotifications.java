@@ -2,6 +2,7 @@ package com.digital5.service;
 
 import com.digital5.entity.ProtocolDevice;
 import com.digital5.exception.DigitalException;
+import com.digital5.repository.AccountRepository;
 import com.digital5.repository.ProtocolDeviceRepository;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.firebase.FirebaseApp;
@@ -21,6 +22,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.io.IOException;
@@ -32,12 +34,17 @@ public class PushNotifications {
     public record MessageQueued(String recipientId) {}
 
     private final ProtocolDeviceRepository devices;
+    private final AccountRepository accounts;
+    private final AccountAccessPolicy access;
     private final FirebaseApp app;
     private final ThreadPoolTaskExecutor worker = new ThreadPoolTaskExecutor();
 
-    public PushNotifications(ProtocolDeviceRepository devices, @Value("${D5_FIREBASE_PROJECT_ID:}") String projectId)
+    public PushNotifications(ProtocolDeviceRepository devices, AccountRepository accounts, AccountAccessPolicy access,
+                             @Value("${D5_FIREBASE_PROJECT_ID:}") String projectId)
             throws IOException {
         this.devices = devices;
+        this.accounts = accounts;
+        this.access = access;
         app = projectId.isBlank() ? null : FirebaseApp.initializeApp(FirebaseOptions.builder()
                 .setProjectId(projectId)
                 .setCredentials(GoogleCredentials.getApplicationDefault())
@@ -50,7 +57,9 @@ public class PushNotifications {
         worker.initialize();
     }
 
+    @Transactional(rollbackFor = DigitalException.class)
     public void register(String userId, String token) throws DigitalException {
+        access.requireUse(accounts.lockByUuid(userId).orElseThrow(AccountAccessPolicy::denied));
         if (app == null) {
             throw new DigitalException(HttpStatus.SERVICE_UNAVAILABLE, "Push notifications are not configured on this server.");
         }
@@ -73,9 +82,15 @@ public class PushNotifications {
         }
     }
 
+    String activeToken(String recipientId) {
+        return accounts.findById(recipientId).filter(access::canUseApp)
+                .flatMap(account -> devices.findById(account.getUuid()))
+                .map(ProtocolDevice::getPushToken).orElse(null);
+    }
+
     private void send(String recipientId) {
         try {
-            String token = devices.findById(recipientId).map(ProtocolDevice::getPushToken).orElse(null);
+            String token = activeToken(recipientId);
             if (token == null) return;
             try {
                 FirebaseMessaging.getInstance(app).send(message(token));

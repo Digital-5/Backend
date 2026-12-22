@@ -4,6 +4,7 @@ import com.digital5.data.ErrorResponse;
 import com.digital5.entity.AccountEntity;
 import com.digital5.exception.DigitalException;
 import com.digital5.logger.Logger;
+import com.digital5.service.AccountAccessPolicy;
 import com.digital5.service.JWTService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -28,9 +29,20 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private static final String BEARER_PREFIX = "Bearer ";
 
     private final JWTService jwtService;
+    private final AccountAccessPolicy access;
 
-    public JwtAuthenticationFilter(JWTService jwtService) {
+    public JwtAuthenticationFilter(JWTService jwtService, AccountAccessPolicy access) {
         this.jwtService = jwtService;
+        this.access = access;
+    }
+
+    private static boolean isAccessRequest(HttpServletRequest request) {
+        String path = request.getRequestURI().substring(request.getContextPath().length());
+        return switch (request.getMethod()) {
+            case "GET" -> path.equals("/account/status") || path.equals("/account/access");
+            case "POST" -> path.equals("/account/claim-invite");
+            default -> false;
+        };
     }
 
     @Override
@@ -47,9 +59,12 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             AccountEntity account;
             try {
                 account = jwtService.verifyAccount(token);
+                if (account != null && !isAccessRequest(request)) {
+                    access.requireUse(account);
+                }
             } catch (DigitalException e) {
                 Logger.logBackendException(e);
-                ErrorResponse errorResponse = new ErrorResponse(e.getStatusCode(), e.getMessage());
+                ErrorResponse errorResponse = new ErrorResponse(e.getStatusCode(), e.getCode(), e.getMessage());
                 response.setStatus(e.getStatusCode().value());
                 response.setContentType("application/json");
                 response.getWriter().write(errorResponse.toJsonString());

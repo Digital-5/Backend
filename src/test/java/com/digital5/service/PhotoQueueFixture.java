@@ -36,11 +36,11 @@ public abstract class PhotoQueueFixture {
 
     static AccountEntity actor(String user) {
         // Fresh test accounts are at generation zero (the JWT filter supplies this snapshot in production).
-        return new AccountEntity(user, user, (short) 0, 1L);
+        return new AccountEntity(user, user, (short) 1, 1L);
     }
 
     void addAccount(String user, boolean device) {
-        jdbc.update("INSERT INTO account (uuid, username, status, created_at) VALUES (?, ?, 0, 1)", user, user);
+        jdbc.update("INSERT INTO account (uuid, username, status, created_at) VALUES (?, ?, 1, 1)", user, user);
         if (device) jdbc.update("""
                 INSERT INTO protocol_device (user_id, identity_key, signed_key_id, signed_key,
                     signed_key_signature, kem_key_id, kem_key, kem_key_signature)
