@@ -468,22 +468,16 @@ class PhotoPostgresCapacityTest {
 
         private void command(String... args) throws Exception {
             args[0] = bin.resolve(args[0]).toString();
-            var pb = new ProcessBuilder(args).redirectErrorStream(true).redirectOutput(root.resolve("command.log").toFile());
+            // On Windows a child of pg_ctl can keep a redirected file open past @TempDir cleanup.
+            var pb = new ProcessBuilder(args).redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.INHERIT);
             pb.environment().keySet().removeIf(k -> k.startsWith("PG"));
             var process = pb.start();
             try {
                 assertTrue(process.waitFor(30, TimeUnit.SECONDS), "PostgreSQL command timed out: " + args[0]);
-                assertEquals(0, process.exitValue(), () -> "Failed " + args[0] + ": " + diagnostic());
+                assertEquals(0, process.exitValue(), () -> "Failed " + args[0]);
             } finally {
                 process.destroyForcibly();
-            }
-        }
-
-        private String diagnostic() {
-            try {
-                return Files.readString(root.resolve("command.log"));
-            } catch (java.io.IOException e) {
-                return e.toString();
             }
         }
 

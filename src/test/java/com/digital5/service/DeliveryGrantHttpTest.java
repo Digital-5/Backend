@@ -39,6 +39,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class DeliveryGrantHttpTest extends PhotoQueueFixture {
     private static final String SETTINGS = "/delivery-grants/settings";
     private static final String REQUESTS = "/delivery-requests";
+    private static final String ACCEPT = REQUESTS + "/{senderId}/accept/{requestId}";
     private static final String GRANT = "/delivery-grants/{senderId}";
     @Autowired WebApplicationContext context;
     @Autowired FilterChainProxy security;
@@ -76,7 +77,7 @@ class DeliveryGrantHttpTest extends PhotoQueueFixture {
         String unknown = UUID.randomUUID().toString();
         for (var request : List.of(get(GRANT, sender), put(GRANT, sender), delete(GRANT, sender),
                 get(SETTINGS), put(SETTINGS), get(REQUESTS), post(REQUESTS + "/" + recipient),
-                delete(REQUESTS + "/" + sender), put(REQUESTS + "/" + sender + "/block"))) {
+                put(ACCEPT, sender, unknown), delete(REQUESTS + "/" + sender), put(REQUESTS + "/" + sender + "/block"))) {
             mvc.perform(request).andExpect(status().isForbidden());
             mvc.perform(as(unknown, request)).andExpect(status().isUnauthorized());
         }
@@ -171,10 +172,17 @@ class DeliveryGrantHttpTest extends PhotoQueueFixture {
         assertEquals(before, pendingBytes());
     }
 
-    private void expectInbox(String owner, boolean requested) throws Exception {
-        var result = response(mvc.perform(as(owner, get(REQUESTS))).andExpect(status().isOk()));
-        var expected = requested ? List.of(Map.of("senderId", sender, "username", sender)) : List.of();
-        assertEquals(json.valueToTree(expected), result);
+    private void expectEmptyInbox(String owner) throws Exception {
+        mvc.perform(as(owner, get(REQUESTS))).andExpect(status().isOk()).andExpect(content().json("[]"));
+    }
+
+    private String pendingRequestId() throws Exception {
+        var result = response(mvc.perform(as(recipient, get(REQUESTS))).andExpect(status().isOk()));
+        assertEquals(1, result.size());
+        String requestId = result.get(0).path("requestId").asString();
+        assertEquals(UUID.fromString(requestId).toString(), requestId);
+        assertEquals(json.valueToTree(List.of(Map.of("senderId", sender, "username", sender, "requestId", requestId))), result);
+        return requestId;
     }
 
     @Test
@@ -182,23 +190,29 @@ class DeliveryGrantHttpTest extends PhotoQueueFixture {
         optIn(recipient);
         String to = REQUESTS + "/" + recipient, from = REQUESTS + "/" + sender;
         mvc.perform(as(sender, post(to)).contentType("application/json").content("{}")).andExpect(status().isBadRequest());
-        expectInbox(recipient, false);
+        expectEmptyInbox(recipient);
         mvc.perform(as(sender, post(to))).andExpect(status().isNoContent());
+        String declined = pendingRequestId();
         mvc.perform(as(sender, post(to))).andExpect(status().isNoContent());
-        expectInbox(recipient, true);
-        expectInbox(sender, false);
+        assertEquals(declined, pendingRequestId());
+        expectEmptyInbox(sender);
         expectGrant(recipient, sender, false);
         mvc.perform(as(recipient, delete(from))).andExpect(status().isNoContent());
-        expectInbox(recipient, false);
-        expectGrant(recipient, sender, false);
+        expectEmptyInbox(recipient);
         mvc.perform(as(sender, post(to))).andExpect(status().isNoContent());
-        change(recipient, sender, true);
-        expectInbox(recipient, false);
+        String current = pendingRequestId();
+        mvc.perform(as(recipient, put(ACCEPT, sender, declined))).andExpect(status().isConflict())
+                .andExpect(content().json("{\"code\":\"STALE_DELIVERY_REQUEST\"}"));
+        mvc.perform(as(sender, put(ACCEPT, sender, current))).andExpect(status().isConflict());
+        mvc.perform(as(recipient, put(ACCEPT, sender, "1-2-3-4-5"))).andExpect(status().isBadRequest());
+        expectGrant(recipient, sender, false);
+        mvc.perform(as(recipient, put(ACCEPT, sender, current))).andExpect(status().isNoContent());
+        expectEmptyInbox(recipient);
         expectGrant(recipient, sender, true);
         mvc.perform(as(recipient, put(from + "/block"))).andExpect(status().isNoContent());
         expectGrant(recipient, sender, false);
         mvc.perform(as(sender, post(to))).andExpect(status().isNoContent());
-        expectInbox(recipient, false);
+        expectEmptyInbox(recipient);
         mvc.perform(send(sender, envelope(recipient, MessageType.RATCHET))).andExpect(status().isForbidden());
         change(recipient, sender, true); // deliberate re-grant overrides the block
         mvc.perform(send(sender, envelope(recipient, MessageType.RATCHET))).andExpect(status().isCreated());
@@ -214,7 +228,7 @@ class DeliveryGrantHttpTest extends PhotoQueueFixture {
         var another = UUID.randomUUID().toString();
         addAccount(another, true);
         mvc.perform(as(sender, post(REQUESTS + "/" + another))).andExpect(status().isTooManyRequests());
-        expectInbox(recipient, false);
+        expectEmptyInbox(recipient);
     }
 
     @Test

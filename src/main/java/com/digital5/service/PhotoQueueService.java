@@ -51,6 +51,11 @@ public class PhotoQueueService {
 
     public Status upload(AccountEntity actor, String recipient, String recipientIdentityKey, UUID transfer,
                          byte[] ciphertext, String receiptHash) throws DigitalException {
+        return upload(actor, recipient, recipientIdentityKey, transfer, ciphertext, receiptHash, false);
+    }
+
+    public Status upload(AccountEntity actor, String recipient, String recipientIdentityKey, UUID transfer,
+                         byte[] ciphertext, String receiptHash, boolean staged) throws DigitalException {
         requireHex(receiptHash);
         if (ciphertext == null || ciphertext.length == 0 || transfer == null) throw invalid();
         if (ciphertext.length > 2 * 1024 * 1024) {
@@ -99,11 +104,24 @@ public class PhotoQueueService {
         long deadline = now + TTL;
         jdbc.update("""
                 INSERT INTO photo_transfer (transfer_id, sender_id, recipient_id, expires_at, receipt_hash,
-                    ciphertext_hash, state, ciphertext, sender_generation, recipient_generation)
-                VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)
-                """, transfer, sender, recipient, deadline, receiptHash, digest, ciphertext, actor.getPhotoGeneration(), recipientGeneration);
+                    ciphertext_hash, state, ciphertext, sender_generation, recipient_generation, staged)
+                VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)
+                """, transfer, sender, recipient, deadline, receiptHash, digest, ciphertext,
+                actor.getPhotoGeneration(), recipientGeneration, staged);
         storage.adjustUsage(ciphertext.length);
         return new Status(deadline, "QUEUED", null);
+    }
+
+    /** Runs in the envelope transaction under both account locks. Never restore or extend the bytes. */
+    void admitDescriptor(AccountEntity sender, String recipient, UUID transfer) throws DigitalException {
+        // Match even legacy, already admitted and expired rows: a ratchet send can outlive the payload.
+        if (jdbc.update("""
+                UPDATE photo_transfer SET staged = FALSE
+                WHERE transfer_id = ? AND sender_id = ? AND recipient_id = ?
+                  AND sender_generation = ?
+                  AND sender_generation = (SELECT photo_generation FROM account WHERE uuid = sender_id)
+                  AND recipient_generation = (SELECT photo_generation FROM account WHERE uuid = recipient_id)
+                """, transfer, sender.getUuid(), recipient, sender.getPhotoGeneration()) == 0) throw notFound();
     }
 
     private long lockGeneration(String user) throws DigitalException {
@@ -140,7 +158,7 @@ public class PhotoQueueService {
         lockActor(recipient);
         var payload = jdbc.query("""
                 SELECT expires_at, ciphertext FROM photo_transfer
-                WHERE transfer_id = ? AND recipient_id = ? AND recipient_generation = ?
+                WHERE transfer_id = ? AND recipient_id = ? AND recipient_generation = ? AND NOT staged
                 """,
                 (rs, n) -> new Payload(rs.getLong(1), rs.getBytes(2)), transfer, recipient.getUuid(), recipient.getPhotoGeneration())
                 .stream().findFirst().orElseThrow(PhotoQueueService::notFound);
@@ -158,7 +176,7 @@ public class PhotoQueueService {
         storage.lockUsage();
         Proof proof = jdbc.query("""
                 SELECT receipt_hash, COALESCE(OCTET_LENGTH(ciphertext), 0) FROM photo_transfer
-                WHERE transfer_id = ? AND recipient_id = ? AND recipient_generation = ?
+                WHERE transfer_id = ? AND recipient_id = ? AND recipient_generation = ? AND NOT staged
                 """, (rs, n) -> new Proof(rs.getString(1), rs.getInt(2)), transfer, recipient.getUuid(), recipient.getPhotoGeneration())
                 .stream().findFirst().orElseThrow(PhotoQueueService::notFound);
         if (!MessageDigest.isEqual(HEX.parseHex(proof.hash), sha256(HEX.parseHex(receipt)))) throw invalid();
@@ -173,8 +191,14 @@ public class PhotoQueueService {
     boolean hasPendingIncoming(String recipient) {
         // Resolve expiry under the ledger lock before the single pending-state read.
         reclaimExpired();
-        return jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM photo_transfer WHERE recipient_id = ? AND state = 'QUEUED')",
-                Boolean.class, recipient);
+        return jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM photo_transfer WHERE recipient_id = ? AND state = 'QUEUED' AND NOT staged)
+                """, Boolean.class, recipient);
+    }
+
+    void expireStagedFor(String account) {
+        storage.lockUsage();
+        storage.reclaimStagedFor(account);
     }
 
     void reclaimExpired() {

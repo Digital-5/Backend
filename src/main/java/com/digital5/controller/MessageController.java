@@ -36,9 +36,11 @@ public class MessageController {
     @ResponseStatus(HttpStatus.CREATED)
     public Envelope sendEnvelope(@AuthenticationPrincipal AccountEntity account, @Valid @RequestBody SendEnvelope envelope,
                                  @RequestHeader(name = "Idempotency-Key", required = false) String key,
-                                 @RequestHeader(name = "X-Message-Created-At", required = false) String createdAt)
+                                 @RequestHeader(name = "X-Message-Created-At", required = false) String createdAt,
+                                 @RequestHeader(name = "X-Photo-Transfer-Id", required = false) String photoTransfer)
             throws DigitalException {
-        return messages.send(account, envelope, TextRetry.parse(key, createdAt));
+        return messages.send(account, envelope, TextRetry.parse(key, createdAt),
+                photoTransfer == null ? null : PhotoController.uuid(photoTransfer));
     }
 
     @GetMapping

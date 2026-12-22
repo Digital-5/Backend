@@ -4,13 +4,13 @@ Run the single JUnit method below, **not** `spring-boot:run` or a running Compos
 
 ## Run
 
-Prerequisites: Java 21, Node ≥20.19 on the Java process's PATH, the `.main-worktrees/SignalProtocolReactLib` build (`dist/index.js` and its runtime dependencies), and the frontend's dependencies including its platform-native esbuild. No account, DB URL, production config or Docker is needed. Run from the Digital5 root with the sibling builds supplied by their owners:
+Prerequisites: Java 21, Node ≥20.19 on the Java process's PATH, a built `SignalProtocolReactLib` (`dist/index.js` and its runtime dependencies), and the frontend's dependencies including its platform-native esbuild. No account, DB URL, production config or Docker is needed. Run from the directory containing the three matching checkouts:
 
 ```sh
 set -eu
 root=$PWD
-front="$root/.main-worktrees/Frontend"
-export SIGNAL_LIB_DIR="$root/.main-worktrees/SignalProtocolReactLib"
+front="$root/Frontend"
+export SIGNAL_LIB_DIR="$root/SignalProtocolReactLib"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 export D5_PHOTO_CODEC="$stage/photo-codec.cjs" D5_PHOTO_INTEROP=1
@@ -33,7 +33,7 @@ cmd.exe /d /c mvnw.cmd -o -Dtest=ProtocolInteropTest#stagedPhotoLifecycleOverHtt
 
 ## What passes the gate
 
-- Photo capability alone does not open a protected mailbox. With real signed tokens the test verifies that another user's grant cannot authorize Bob's inbox. Bob explicitly approves Alice before upload, then revokes her after the messages are queued. The same transfer remains accessible for receipt and idempotent retry, but a new transfer is refused.
+- Photo capability alone does not open a protected mailbox. Bob grants delivery before Alice uploads with `X-Photo-Staged: true`. Download still fails. Revoking before the descriptor POST leaves the inbox empty and the bytes inaccessible. After a fresh grant, the descriptor POST carries `X-Photo-Transfer-Id` and releases the bytes. Revoking again does not recall the accepted delivery, but a new transfer is refused.
 
 - Three new accounts register over HTTP with generated identity keys, real signed prekeys and last-resort KEM keys. Authenticated requests use XEdDSA tokens with a five-minute lifetime. Every account advertises photo capability (Bob sends Android's one-byte `0x00` body) before Alice uploads a synthetic 1×1 JPEG sealed by the actual frontend codec.
 - The binary upload carries the recipient identity from the session bundle and the lowercase SHA-256 commitment, independently recomputed over the 32 raw proof bytes. The descriptor envelope pins that same identity, including on retries. The descriptor, key and proof travel in PQXDH/ratchet ciphertext; the test checks both the outer JSON and the base64-decoded protocol JSON for accidental disclosure.

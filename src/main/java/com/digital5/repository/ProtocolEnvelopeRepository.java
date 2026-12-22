@@ -21,8 +21,4 @@ public interface ProtocolEnvelopeRepository extends JpaRepository<ProtocolEnvelo
     int acknowledge(long id, String recipientUserId);
 
     boolean existsByRecipientUserId(String recipientUserId);
-
-    @Modifying
-    @Query("delete from ProtocolEnvelope e where e.recipientUserId = :recipientUserId")
-    int deleteAllForRecipient(String recipientUserId);
 }

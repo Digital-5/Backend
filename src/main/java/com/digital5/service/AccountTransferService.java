@@ -137,6 +137,7 @@ public class AccountTransferService {
         }
         protocolKeys.replaceIdentity(userId, upload);
         grants.identityReplaced(userId);
+        photos.expireStagedFor(userId);
         account.advancePhotoGeneration();
 
         transfers.delete(transfer);

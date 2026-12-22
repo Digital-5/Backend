@@ -9,7 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class PhotoQueueMigrationTest {
     @Test
-    void upgradeToV8DoesNotInferGrantsFromExistingPhotoCapabilityOrDeliveryHistory() {
+    void upgradePreservesAcceptedPhotosWithoutInferringGrantsFromDeliveryHistory() {
         try (var db = new SingleConnectionDataSource(
                 "jdbc:h2:mem:delivery_upgrade;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE", true)) {
             var jdbc = new JdbcTemplate(db);
@@ -25,11 +25,18 @@ class PhotoQueueMigrationTest {
             }
             jdbc.update("INSERT INTO protocol_envelope (sender_user_id, recipient_user_id, type, content) VALUES (?, ?, 'RATCHET', 'fixture')",
                     from, to);
+            jdbc.update("""
+                    INSERT INTO photo_transfer (transfer_id, sender_id, recipient_id, sender_generation, recipient_generation,
+                        expires_at, receipt_hash, ciphertext_hash, state, ciphertext)
+                    VALUES (?, ?, ?, 0, 0, 1234, 'proof', 'digest', 'QUEUED', ?)
+                    """, java.util.UUID.randomUUID(), from, to, new byte[]{1});
 
             Flyway.configure().dataSource(db).load().migrate();
 
             assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM delivery_grant", Integer.class));
             assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM protocol_device WHERE photo_enabled", Integer.class));
+            assertEquals(1, jdbc.queryForObject(
+                    "SELECT COUNT(ciphertext) FROM photo_transfer WHERE NOT staged AND state = 'QUEUED'", Integer.class));
             assertEquals("fixture", jdbc.queryForObject(
                     "SELECT content FROM protocol_envelope WHERE sender_user_id = ? AND recipient_user_id = ?", String.class, from, to));
         }

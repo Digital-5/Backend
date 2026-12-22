@@ -4,17 +4,21 @@ import com.digital5.data.models.ProtocolWire.MessageType;
 import com.digital5.entity.AccountEntity;
 import com.digital5.exception.DigitalException;
 import com.digital5.repository.AccountRepository;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -91,10 +95,10 @@ class DeliveryGrantServiceTest extends MessagingFixture {
         forbidden(() -> grants.revoke(sender, to));
         assertTrue(grants.allowed(moved, to));
         grants.grant(recipient, from); // Fresh consent must not allow an already-authenticated old request.
-        forbidden(() -> messages.send(sender, envelope(to, MessageType.RATCHET)));
+        forbidden(() -> messages.send(sender, envelope(to, MessageType.RATCHET), null, null));
         photos.enable(recipient);
         forbidden(() -> photos.upload(sender, to, FIXTURE_IDENTITY, UUID.randomUUID(), new byte[]{1}, "00".repeat(32)));
-        messages.send(moved, envelope(to, MessageType.RATCHET));
+        messages.send(moved, envelope(to, MessageType.RATCHET), null, null);
     }
 
     @Test
@@ -145,6 +149,71 @@ class DeliveryGrantServiceTest extends MessagingFixture {
     }
 
     @Test
+    void approvalFromBeforeASenderMoveCannotConsumeTheReplacementRequest() throws Exception {
+        String from = sender.getUuid(), to = recipient.getUuid();
+        grants.request(sender, to);
+        String original = grants.incoming(recipient).getFirst().requestId();
+        tx.executeWithoutResult(status -> grants.identityReplaced(from));
+        stale(() -> grants.accept(recipient, from, original));
+        assertFalse(grants.allowed(recipient, from));
+
+        grants.request(accounts.findById(from).orElseThrow(), to);
+        var fresh = grants.incoming(recipient).getFirst();
+        assertNotEquals(original, fresh.requestId());
+        stale(() -> grants.accept(recipient, from, original));
+        assertFalse(grants.allowed(recipient, from));
+        assertEquals(List.of(fresh), grants.incoming(recipient));
+
+        grants.accept(recipient, from, fresh.requestId());
+        assertTrue(grants.allowed(recipient, from));
+        assertTrue(grants.incoming(recipient).isEmpty());
+    }
+
+    @Test
+    void duplicateApprovalCannotUndoRevocationOrOverrideABlock() throws Exception {
+        String from = sender.getUuid(), to = recipient.getUuid();
+        grants.request(sender, to);
+        String accepted = grants.incoming(recipient).getFirst().requestId();
+        grants.accept(recipient, from, accepted);
+        stale(() -> grants.accept(recipient, from, accepted));
+        assertTrue(grants.allowed(recipient, from));
+        grants.revoke(recipient, from);
+        stale(() -> grants.accept(recipient, from, accepted));
+        assertFalse(grants.allowed(recipient, from));
+
+        grants.request(sender, to);
+        String blocked = grants.incoming(recipient).getFirst().requestId();
+        grants.block(recipient, from);
+        stale(() -> grants.accept(recipient, from, blocked));
+        assertFalse(grants.allowed(recipient, from));
+        grants.request(sender, to);
+        assertTrue(grants.incoming(recipient).isEmpty());
+    }
+
+    @Test
+    void upgradeAssignsDistinctIdsToPendingV11RequestsAndPreservesBlocks() {
+        try (var db = new SingleConnectionDataSource(
+                "jdbc:h2:mem:delivery_request_upgrade;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE", true)) {
+            var legacy = new JdbcTemplate(db);
+            Flyway.configure().dataSource(db).target("11").load().migrate();
+            String from = sender.getUuid(), to = recipient.getUuid(), blocked = UUID.randomUUID().toString();
+            for (String id : List.of(from, to, blocked)) {
+                legacy.update("INSERT INTO account (uuid, username, status, created_at) VALUES (?, ?, 0, 1)", id, id);
+            }
+            legacy.update("""
+                    INSERT INTO delivery_request (recipient_id, sender_id, blocked)
+                    VALUES (?, ?, FALSE), (?, ?, FALSE), (?, ?, TRUE)
+                    """, to, from, from, to, to, blocked);
+
+            Flyway.configure().dataSource(db).target("12").load().migrate();
+            assertEquals(2, legacy.queryForObject(
+                    "SELECT COUNT(DISTINCT request_id) FROM delivery_request WHERE NOT blocked", Integer.class));
+            assertTrue(legacy.queryForObject("SELECT blocked FROM delivery_request WHERE recipient_id = ? AND sender_id = ?",
+                    Boolean.class, to, blocked));
+        }
+    }
+
+    @Test
     void fullRequestInboxRefusesNewSendersWithoutEvictingOthers() throws Exception {
         for (int i = 0; i < 64; i++) grants.request(newMessagingAccount(), recipient.getUuid());
         var before = grants.incoming(recipient);
@@ -159,5 +228,11 @@ class DeliveryGrantServiceTest extends MessagingFixture {
 
     private static void forbidden(Executable call) {
         assertEquals(HttpStatus.FORBIDDEN, assertThrows(DigitalException.class, call).getStatusCode());
+    }
+
+    private static void stale(Executable call) {
+        var error = assertThrows(DigitalException.class, call);
+        assertEquals(HttpStatus.CONFLICT, error.getStatusCode());
+        assertEquals("STALE_DELIVERY_REQUEST", error.getCode());
     }
 }

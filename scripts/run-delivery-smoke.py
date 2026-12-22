@@ -11,7 +11,7 @@ from xml.etree import ElementTree as ET
 BACKEND = Path(__file__).resolve().parents[1]
 HARNESS = Path('src/test/java/com/digital5/ProtocolInteropTest.java')
 METHOD = 'twoLibraryClientsExchangeEncryptedMessagesOverHttp'
-FAIL = r'FAIL (setup|accounts|opt-in|pending-request|grant|enqueue-ack|authorized-replay|revoke|drain-after-revoke)( HTTP [1-5][0-9]{2})?'
+FAIL = r'FAIL (setup|accounts|opt-in|pending-request|accept|enqueue-ack|authorized-replay|revoke|drain-after-revoke)( HTTP [1-5][0-9]{2})?'
 
 
 class GateError(Exception):

@@ -29,6 +29,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.UUID;
 
 import static com.digital5.data.models.ProtocolWire.MAX_KEY_ID;
 import static com.digital5.service.ProtocolEncoding.decode;
@@ -45,6 +46,7 @@ public class ProtocolMessageService {
     private final TransferLock transferLock;
     private final JdbcTemplate jdbc;
     private final TextReceipts receipts;
+    private final PhotoQueueService photos;
 
     @Value("${text.queue.recipient-count:128}") private int recipientCount;
     @Value("${text.queue.recipient-bytes:4194304}") private long recipientBytes;
@@ -52,12 +54,9 @@ public class ProtocolMessageService {
     public static final String IDENTITY_CHANGED = "IDENTITY_CHANGED";
 
     @Transactional(rollbackFor = DigitalException.class)
-    public Envelope send(AccountEntity account, SendEnvelope envelope) throws DigitalException {
-        return send(account, envelope, null);
-    }
-
-    @Transactional(rollbackFor = DigitalException.class)
-    public Envelope send(AccountEntity account, SendEnvelope envelope, TextRetry retry) throws DigitalException {
+    public Envelope send(AccountEntity account, SendEnvelope envelope, TextRetry retry, UUID photoTransfer)
+            throws DigitalException {
+        if (retry != null && photoTransfer != null) throw invalid("photo retry headers");
         String senderId = account.getUuid();
         String recipientId = envelope.recipientUserId();
         // Holding both account locks makes the transfer check and the insert atomic with
@@ -81,6 +80,7 @@ public class ProtocolMessageService {
         if (bytes > recipientBytes || !envelopes.hasRoom(recipientId, recipientCount, recipientBytes - bytes)) {
             throw new DigitalException(HttpStatus.TOO_MANY_REQUESTS, "INBOX_FULL", "The recipient's inbox is full.");
         }
+        if (photoTransfer != null) photos.admitDescriptor(account, recipientId, photoTransfer);
         Envelope saved = envelopes.save(new ProtocolEnvelope(null, account.getUuid(), envelope.recipientUserId(),
                 envelope.type(), envelope.content())).toWire(account.getUsername());
         if (retry != null) receipts.save(saved, retry, digest);

@@ -76,13 +76,15 @@ async function smoke() {
     phase = 'pending-request';
     await req('POST', `${requests}/${b.id}`, a, 204);
     const pending = await list(requests); assert(pending.length === 1 && pending[0].senderId === a.id);
+    assert.match(pending[0].requestId, uuid);
+    const accept = `${requests}/${a.id}/accept/${pending[0].requestId}`;
     await req('GET', bundlePath, a, 403); await count(2); // A request is not consent.
     // A sender may already know Bob's public fallback bundle. Lack of a fresh prekey is not a text gate.
     const cached = await lib.pqxdhInitiate(a.identity, {...b.upload, oneTimePreKey: null}, first);
     await post(prepared(b, cached.initialMessage), 403); assert.equal((await list(mail)).length, 0);
 
-    phase = 'grant';
-    await req('PUT', grant, b, 204); assert.equal((await list(requests)).length, 0);
+    phase = 'accept';
+    await req('PUT', accept, b, 204); assert.equal((await list(requests)).length, 0);
     const bundle = await get(bundlePath, a); assert.equal(bundle.identityKey, b.upload.identityKey);
     assert(bundle.oneTimePreKey && bundle.kemPreKey.lastResort === false); await count(1);
 
@@ -94,6 +96,7 @@ async function smoke() {
 
     phase = 'revoke';
     await req('DELETE', grant, b, 204);
+    assert.equal((await (await req('PUT', accept, b, 409)).json()).code, 'STALE_DELIVERY_REQUEST');
     await req('GET', bundlePath, a, 403); await count(1);
     const fresh = prepared(b, (await lib.encrypt(init.session, second)).message);
     await post(fresh, 403); await post({body: fresh.body}, 403); // With and without retry headers.
@@ -117,7 +120,7 @@ async function smoke() {
     phase = 'authorized-replay';
     await post(saved, 403); // Even a post-ACK receipt is subject to current consent.
     await req('PUT', grant, b, 204);
-    assert.deepEqual(await (await post(saved, [200, 201])).json(), original);
+    assert.deepEqual(await (await post(saved, 201)).json(), original);
     assert.deepEqual(await list(mail), []);
 }
 

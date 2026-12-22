@@ -48,7 +48,11 @@ class ProtocolInteropTest {
     }
 
     private void runNode(Path script, String argument) throws Exception {
-        Process process = new ProcessBuilder("node", script.toAbsolutePath().toString(), argument).inheritIO().start();
+        // Surefire reserves the fork's stdout for its test-report channel.
+        Process process = new ProcessBuilder("node", script.toAbsolutePath().toString(), argument)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.INHERIT)
+                .start();
         try {
             assertTrue(process.waitFor(90, TimeUnit.SECONDS), "Node interoperability test timed out");
             assertEquals(0, process.exitValue(), "Node interoperability test failed");

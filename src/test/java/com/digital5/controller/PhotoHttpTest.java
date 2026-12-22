@@ -189,6 +189,7 @@ class PhotoHttpTest {
         for (String hash : List.of("f".repeat(63), "G".repeat(64), "A".repeat(64))) {
             send(upload(sender, path, recipient, body).setHeader("X-Receipt-Hash", hash), 400);
         }
+        send(upload(sender, path, recipient, body).header("X-Photo-Staged", "invalid"), 400);
         send(request(path, sender).header("Content-Type", BINARY).header("X-Receipt-Hash", "a".repeat(64))
                 .header("X-Recipient-Identity-Key", FIXTURE_IDENTITY).PUT(body), 400);
         send(upload(sender, path, "1-2-3-4-5", body), 400);

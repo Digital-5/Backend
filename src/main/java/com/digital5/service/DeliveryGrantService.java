@@ -22,14 +22,14 @@ public class DeliveryGrantService {
     private static final int MAX_INCOMING = 64;
     private final JdbcTemplate jdbc;
 
-    public record Incoming(String senderId, String username) {}
+    public record Incoming(String senderId, String username, String requestId) {}
 
     public List<Incoming> incoming(AccountEntity recipient) throws DigitalException {
         lockForGrant(recipient, recipient.getUuid());
         return jdbc.query("""
-                SELECT r.sender_id, a.username FROM delivery_request r JOIN account a ON a.uuid = r.sender_id
+                SELECT r.sender_id, a.username, r.request_id FROM delivery_request r JOIN account a ON a.uuid = r.sender_id
                 WHERE r.recipient_id = ? AND NOT r.blocked ORDER BY a.username, r.sender_id
-                """, (rs, row) -> new Incoming(rs.getString(1), rs.getString(2)), recipient.getUuid());
+                """, (rs, row) -> new Incoming(rs.getString(1), rs.getString(2), rs.getString(3)), recipient.getUuid());
     }
 
     public void request(AccountEntity sender, String recipient) throws DigitalException {
@@ -54,6 +54,20 @@ public class DeliveryGrantService {
 
     private static DigitalException limited() {
         return new DigitalException(HttpStatus.TOO_MANY_REQUESTS, "Contact request limit reached. Try later.");
+    }
+
+    public void accept(AccountEntity recipient, String sender, String requestId) throws DigitalException {
+        UUID version = requireUuid(requestId);
+        lockForGrant(recipient, sender);
+        String owner = recipient.getUuid();
+        int consumed = jdbc.update("""
+                DELETE FROM delivery_request
+                WHERE recipient_id = ? AND sender_id = ? AND request_id = ? AND NOT blocked
+                """, owner, sender, version);
+        if (consumed != 1) {
+            throw new DigitalException(HttpStatus.CONFLICT, "STALE_DELIVERY_REQUEST", "This request is no longer pending.");
+        }
+        grantLocked(owner, sender);
     }
 
     public void decline(AccountEntity recipient, String sender) throws DigitalException {
@@ -92,8 +106,12 @@ public class DeliveryGrantService {
     public void grant(AccountEntity recipient, String sender) throws DigitalException {
         lockForGrant(recipient, sender);
         jdbc.update("DELETE FROM delivery_request WHERE recipient_id = ? AND sender_id = ?", recipient.getUuid(), sender);
-        if (!hasGrant(jdbc, recipient.getUuid(), sender)) {
-            jdbc.update("INSERT INTO delivery_grant (recipient_id, sender_id) VALUES (?, ?)", recipient.getUuid(), sender);
+        grantLocked(recipient.getUuid(), sender);
+    }
+
+    private void grantLocked(String recipient, String sender) {
+        if (!hasGrant(jdbc, recipient, sender)) {
+            jdbc.update("INSERT INTO delivery_grant (recipient_id, sender_id) VALUES (?, ?)", recipient, sender);
         }
     }
 
@@ -114,7 +132,8 @@ public class DeliveryGrantService {
     }
 
     private void lockForGrant(AccountEntity recipient, String sender) throws DigitalException {
-        if (!canonicalUuid(recipient.getUuid()) || !canonicalUuid(sender)) throw ProtocolEncoding.invalid("UUID");
+        requireUuid(recipient.getUuid());
+        requireUuid(sender);
         lockParticipants(jdbc, recipient, sender);
     }
 
@@ -167,12 +186,14 @@ public class DeliveryGrantService {
                 new DigitalException(HttpStatus.NOT_FOUND, "Messaging account not found."));
     }
 
-    private static boolean canonicalUuid(String value) {
-        if (value == null || value.length() != 36) return false;
+    private static UUID requireUuid(String value) throws DigitalException {
+        if (value == null || value.length() != 36) throw ProtocolEncoding.invalid("UUID");
         try {
-            return UUID.fromString(value).toString().equals(value);
+            UUID uuid = UUID.fromString(value);
+            if (uuid.toString().equals(value)) return uuid;
         } catch (IllegalArgumentException ignored) {
-            return false;
+            // Reject malformed and non-canonical UUIDs alike.
         }
+        throw ProtocolEncoding.invalid("UUID");
     }
 }

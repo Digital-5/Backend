@@ -37,6 +37,13 @@ public class DeliveryRequestController {
         grants.request(sender, recipientId);
     }
 
+    @PutMapping("/{senderId}/accept/{requestId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void accept(@AuthenticationPrincipal AccountEntity recipient, @PathVariable String senderId,
+                       @PathVariable String requestId) throws DigitalException {
+        grants.accept(recipient, senderId, requestId);
+    }
+
     @DeleteMapping("/{senderId}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void decline(@AuthenticationPrincipal AccountEntity recipient, @PathVariable String senderId) throws DigitalException {

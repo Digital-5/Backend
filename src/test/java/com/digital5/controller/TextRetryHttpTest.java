@@ -64,6 +64,8 @@ class TextRetryHttpTest extends MessagingFixture {
         }
         send(post(sender, key, created, body).header("Idempotency-Key", key), 400);
         send(post(sender, key, created, body).header("X-Message-Created-At", created), 400);
+        send(post(sender, key, created, body).header("X-Photo-Transfer-Id", key), 400);
+        send(post(sender, null, null, body).header("X-Photo-Transfer-Id", "1-2-3-4-5"), 400);
         JsonNode one = send(post(sender, null, null, body), 201);
         JsonNode two = send(post(sender, null, null, body), 201);
         assertNotEquals(one.path("id"), two.path("id"));
