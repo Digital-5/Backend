@@ -20,16 +20,22 @@ class FlywayMigrationTest {
     void onlyExistingPendingAccountsCanClaimAndUpgradeNeverReopensBootstrap() {
         try (var dataSource = database("invite_upgrade")) {
             var jdbc = new JdbcTemplate(dataSource);
-            Flyway.configure().dataSource(dataSource).target("7").load().migrate();
+            Flyway.configure().dataSource(dataSource).target("13").load().migrate();
             jdbc.update("""
                     INSERT INTO account (uuid, username, status, created_at)
                     VALUES ('01', 'pending', 0, 1), ('02', 'verified', 1, 1), ('03', 'deleted', 2, 1)
                     """);
+            jdbc.update("UPDATE account SET protected_inbox = TRUE WHERE uuid = '01'");
+            jdbc.update("INSERT INTO delivery_grant (recipient_id, sender_id) VALUES ('01', '02')");
+            jdbc.update("INSERT INTO delivery_request (recipient_id, sender_id, blocked) VALUES ('02', '01', TRUE)");
             var flyway = Flyway.configure().dataSource(dataSource).load();
             flyway.migrate();
             jdbc.update("INSERT INTO account (uuid, username, status, created_at) VALUES ('04', 'later', 0, 1)");
             assertEquals(List.of("01"), jdbc.queryForList("SELECT uuid FROM account WHERE legacy_pending", String.class));
             assertEquals(List.of(0, 1, 2, 0), jdbc.queryForList("SELECT status FROM account ORDER BY uuid", Integer.class));
+            assertTrue(jdbc.queryForObject("SELECT protected_inbox FROM account WHERE uuid = '01'", Boolean.class));
+            assertEquals("02", jdbc.queryForObject("SELECT sender_id FROM delivery_grant WHERE recipient_id = '01'", String.class));
+            assertTrue(jdbc.queryForObject("SELECT blocked FROM delivery_request WHERE recipient_id = '02'", Boolean.class));
             var original = jdbc.queryForMap("SELECT * FROM admission_state");
             assertTrue((boolean) original.get("bootstrap_sealed"));
             assertTrue((long) original.get("grace_until") > (long) original.get("cutover_at"));

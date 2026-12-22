@@ -39,15 +39,19 @@ final class PhotoQueueStorage {
     }
 
     long reclaimExpired(long now) {
-        long bytes = jdbc.queryForObject("""
-                SELECT COALESCE(SUM(OCTET_LENGTH(ciphertext)), 0) FROM photo_transfer
-                WHERE state = 'QUEUED' AND expires_at <= ?
-                """, Long.class, now);
+        return reclaim("expires_at <= ?", now);
+    }
+
+    void reclaimStagedFor(String account) {
+        reclaim("staged AND (sender_id = ? OR recipient_id = ?)", account, account);
+    }
+
+    private long reclaim(String condition, Object... parameters) {
+        String where = " WHERE state = 'QUEUED' AND " + condition;
+        long bytes = jdbc.queryForObject(
+                "SELECT COALESCE(SUM(OCTET_LENGTH(ciphertext)), 0) FROM photo_transfer" + where, Long.class, parameters);
         if (bytes != 0) {
-            jdbc.update("""
-                    UPDATE photo_transfer SET ciphertext = NULL, state = 'EXPIRED'
-                    WHERE state = 'QUEUED' AND expires_at <= ?
-                    """, now);
+            jdbc.update("UPDATE photo_transfer SET ciphertext = NULL, state = 'EXPIRED'" + where, parameters);
             adjustUsage(-bytes);
         }
         return bytes;

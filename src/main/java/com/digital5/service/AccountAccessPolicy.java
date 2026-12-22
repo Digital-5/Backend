@@ -34,6 +34,17 @@ public class AccountAccessPolicy {
                 grace ? Mode.GRACE : Mode.ENFORCED);
     }
 
+    // Use one database-clock decision for every account in a single listing.
+    Snapshot snapshot() {
+        return new Snapshot(inGrace());
+    }
+
+    record Snapshot(boolean grace) {
+        boolean canUseApp(short status, boolean suspended, boolean legacyPending) {
+            return decide(status, suspended, legacyPending, grace).canUseApp();
+        }
+    }
+
     boolean canUseApp(short status, boolean suspended, boolean legacyPending) {
         return decide(status, suspended, legacyPending, legacyPending && inGrace()).canUseApp();
     }

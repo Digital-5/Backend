@@ -58,6 +58,7 @@ public class AccountTransferService {
     private final XEdDsaVerifier verifier;
     private final PhotoQueueService photos;
     private final AccountAccessPolicy access;
+    private final DeliveryGrantService grants;
 
     /** The exact bytes the old phone signs to approve a transfer. */
     public static byte[] approvalPayload(String userId, String transferId, String nonce, String newIdentityKey) {
@@ -131,14 +132,15 @@ public class AccountTransferService {
                         && t.getNewIdentityKey().equals(upload.identityKey()))
                 .orElseThrow(AccountTransferService::noTransfer);
 
-        // Check again under the account lock; never orphan live old-phone photo ciphertext.
-        if (photos.hasPendingIncoming(userId)) {
-            throw new DigitalException(HttpStatus.CONFLICT, PENDING_MESSAGES, "Pending photos must be drained.");
+        // Fail closed even if an older writer queued something after approval.
+        if (envelopes.existsByRecipientUserId(userId) || photos.hasPendingIncoming(userId)) {
+            throw new DigitalException(HttpStatus.CONFLICT, PENDING_MESSAGES, "Pending messages and photos must be drained.");
         }
         protocolKeys.replaceIdentity(userId, upload);
+        grants.identityReplaced(userId);
+        photos.expireStagedFor(userId);
         account.advancePhotoGeneration();
-        // Preserve the upstream envelope safety net.
-        envelopes.deleteAllForRecipient(userId);
+
         transfers.delete(transfer);
         return new AccountName(userId, account.getUsername());
     }

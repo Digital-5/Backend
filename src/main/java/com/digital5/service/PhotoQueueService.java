@@ -39,7 +39,7 @@ public class PhotoQueueService {
     }
 
     public record Status(long expiresAt, String state, String receipt) {}
-    private record Binding(String sender, String recipient, String hash, String proofHash, Status status,
+    private record Binding(String sender, String recipient, String hash, String proofHash,
                            long senderGeneration, long recipientGeneration) {}
     private record RecipientDevice(String identityKey, boolean enabled) {}
     private record Proof(String hash, int pendingBytes) {}
@@ -57,6 +57,11 @@ public class PhotoQueueService {
 
     public Status upload(AccountEntity actor, String recipient, String recipientIdentityKey, UUID transfer,
                          byte[] ciphertext, String receiptHash) throws DigitalException {
+        return upload(actor, recipient, recipientIdentityKey, transfer, ciphertext, receiptHash, false);
+    }
+
+    public Status upload(AccountEntity actor, String recipient, String recipientIdentityKey, UUID transfer,
+                         byte[] ciphertext, String receiptHash, boolean staged) throws DigitalException {
         requireHex(receiptHash);
         if (ciphertext == null || ciphertext.length == 0 || transfer == null) throw invalid();
         if (ciphertext.length > 2 * 1024 * 1024) {
@@ -82,13 +87,12 @@ public class PhotoQueueService {
         ProtocolEncoding.requireRecipientIdentity(recipientIdentityKey, device.identityKey());
         long pending = storage.lockUsage();
         long now = clock.now(); // One as-of instant for expiry, admission and the new deadline.
-        pending -= storage.reclaimExpired(now);
         var existing = jdbc.query("""
-                SELECT sender_id, recipient_id, ciphertext_hash, receipt_hash, expires_at, state, receipt,
+                SELECT sender_id, recipient_id, ciphertext_hash, receipt_hash,
                        sender_generation, recipient_generation
                 FROM photo_transfer WHERE transfer_id = ?
                 """, (rs, n) -> new Binding(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
-                new Status(rs.getLong(5), rs.getString(6), rs.getString(7)), rs.getLong(8), rs.getLong(9)), transfer);
+                rs.getLong(5), rs.getLong(6)), transfer);
         if (!existing.isEmpty()) {
             Binding b = existing.getFirst();
             if (!b.sender.equals(sender) || !b.recipient.equals(recipient) || !b.hash.equals(digest)
@@ -96,18 +100,34 @@ public class PhotoQueueService {
                     || !b.proofHash.equals(receiptHash)) {
                 throw new DigitalException(HttpStatus.CONFLICT, "Transfer ID is already in use.");
             }
-            return b.status;
+            // An exact retry observes the existing transfer, not a new admission.
+            return status(actor, transfer);
         }
+        DeliveryGrantService.requireForAdmission(jdbc, actor, recipient);
         if (!device.enabled()) throw new DigitalException(HttpStatus.CONFLICT, "Recipient has not enabled photo transfers.");
+        pending -= storage.reclaimExpired(now);
         storage.checkAdmission(pending, sender, recipient, ciphertext.length);
         long deadline = now + TTL;
         jdbc.update("""
                 INSERT INTO photo_transfer (transfer_id, sender_id, recipient_id, expires_at, receipt_hash,
-                    ciphertext_hash, state, ciphertext, sender_generation, recipient_generation)
-                VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)
-                """, transfer, sender, recipient, deadline, receiptHash, digest, ciphertext, actor.getPhotoGeneration(), recipientGeneration);
+                    ciphertext_hash, state, ciphertext, sender_generation, recipient_generation, staged)
+                VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)
+                """, transfer, sender, recipient, deadline, receiptHash, digest, ciphertext,
+                actor.getPhotoGeneration(), recipientGeneration, staged);
         storage.adjustUsage(ciphertext.length);
         return new Status(deadline, "QUEUED", null);
+    }
+
+    /** Runs in the envelope transaction under both account locks. Never restore or extend the bytes. */
+    void admitDescriptor(AccountEntity sender, String recipient, UUID transfer) throws DigitalException {
+        // Match even legacy, already admitted and expired rows: a ratchet send can outlive the payload.
+        if (jdbc.update("""
+                UPDATE photo_transfer SET staged = FALSE
+                WHERE transfer_id = ? AND sender_id = ? AND recipient_id = ?
+                  AND sender_generation = ?
+                  AND sender_generation = (SELECT photo_generation FROM account WHERE uuid = sender_id)
+                  AND recipient_generation = (SELECT photo_generation FROM account WHERE uuid = recipient_id)
+                """, transfer, sender.getUuid(), recipient, sender.getPhotoGeneration()) == 0) throw notFound();
     }
 
     private long lockGeneration(String user, boolean actor) throws DigitalException {
@@ -150,7 +170,7 @@ public class PhotoQueueService {
         lockActor(recipient);
         var payload = jdbc.query("""
                 SELECT expires_at, ciphertext FROM photo_transfer
-                WHERE transfer_id = ? AND recipient_id = ? AND recipient_generation = ?
+                WHERE transfer_id = ? AND recipient_id = ? AND recipient_generation = ? AND NOT staged
                 """,
                 (rs, n) -> new Payload(rs.getLong(1), rs.getBytes(2)), transfer, recipient.getUuid(), recipient.getPhotoGeneration())
                 .stream().findFirst().orElseThrow(PhotoQueueService::notFound);
@@ -168,7 +188,7 @@ public class PhotoQueueService {
         storage.lockUsage();
         Proof proof = jdbc.query("""
                 SELECT receipt_hash, COALESCE(OCTET_LENGTH(ciphertext), 0) FROM photo_transfer
-                WHERE transfer_id = ? AND recipient_id = ? AND recipient_generation = ?
+                WHERE transfer_id = ? AND recipient_id = ? AND recipient_generation = ? AND NOT staged
                 """, (rs, n) -> new Proof(rs.getString(1), rs.getInt(2)), transfer, recipient.getUuid(), recipient.getPhotoGeneration())
                 .stream().findFirst().orElseThrow(PhotoQueueService::notFound);
         if (!MessageDigest.isEqual(HEX.parseHex(proof.hash), sha256(HEX.parseHex(receipt)))) throw invalid();
@@ -183,8 +203,14 @@ public class PhotoQueueService {
     boolean hasPendingIncoming(String recipient) {
         // Resolve expiry under the ledger lock before the single pending-state read.
         reclaimExpired();
-        return jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM photo_transfer WHERE recipient_id = ? AND state = 'QUEUED')",
-                Boolean.class, recipient);
+        return jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM photo_transfer WHERE recipient_id = ? AND state = 'QUEUED' AND NOT staged)
+                """, Boolean.class, recipient);
+    }
+
+    void expireStagedFor(String account) {
+        storage.lockUsage();
+        storage.reclaimStagedFor(account);
     }
 
     void reclaimExpired() {

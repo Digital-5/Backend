@@ -8,6 +8,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -227,6 +229,96 @@ class PhotoPostgresCapacityTest {
         }
     }
 
+    @Test
+    void newUploadWaitsForPendingRevocationAndCannotCommitAfterIt() throws Exception {
+        var photo = transfer(new byte[]{42});
+        try (var db = new PostgresCluster(tmp)) {
+            db.start();
+            Flyway.configure().dataSource(db.dataSource()).load().migrate();
+            try (var ctx = serviceContext(db); var pool = Executors.newSingleThreadExecutor()) {
+                register(ctx, photo.sender, photo.recipient);
+                var queue = ctx.getBean(PhotoQueueService.class);
+                var grants = ctx.getBean(DeliveryGrantService.class);
+                grants.protect(actor(photo.recipient));
+                grants.grant(actor(photo.recipient), photo.sender);
+                var jdbc = ctx.getBean(JdbcTemplate.class);
+                // This context has no scheduled sweep. Rejected admissions must not even
+                // reclaim a different transfer as a side effect of inspecting quota.
+                var expired = new Transfer(photo.sender, photo.recipient, UUID.randomUUID(), new byte[]{1, 2});
+                expired.upload(queue);
+                jdbc.update("UPDATE photo_transfer SET expires_at = 1 WHERE transfer_id = ?", expired.id);
+                var tx = new TransactionTemplate(ctx.getBean(JdbcTransactionManager.class));
+                // Hold the real revoke uncommitted. A plain nonlocking admission check would
+                // still see the old grant and incorrectly allow the upload to finish here.
+                var admission = tx.execute(ignored -> {
+                    assertDoesNotThrow(() -> grants.revoke(actor(photo.recipient), photo.sender));
+                    var attempt = pool.submit(() -> photo.attempt(queue, HttpStatus.FORBIDDEN));
+                    assertDoesNotThrow(() -> awaitBlocked(new JdbcTemplate(db.dataSource()), 1));
+                    return attempt;
+                }); // commit the revoke before waiting for the admission result
+                assertNull(admission.get(10, TimeUnit.SECONDS));
+                assertEquals(HttpStatus.NOT_FOUND, assertThrows(DigitalException.class,
+                        () -> queue.status(actor(photo.sender), photo.id)).getStatusCode());
+                assertArrayEquals(expired.bytes, jdbc.queryForObject("SELECT ciphertext FROM photo_transfer WHERE transfer_id = ?",
+                        byte[].class, expired.id));
+                assertEquals((long) expired.bytes.length,
+                        jdbc.queryForObject("SELECT pending_bytes FROM photo_queue_usage WHERE id = 1", Long.class));
+                grants.grant(actor(photo.recipient), photo.sender);
+                photo.assertQueued(queue, photo.upload(queue)); // no transfer ID or bytes reserved on denial
+            }
+        }
+    }
+
+    @Test
+    void requestBudgetIsSerializedAcrossRecipientsAndSurvivesRestart() throws Exception {
+        String from = user(), first = user(), second = user();
+        try (var db = new PostgresCluster(tmp)) {
+            db.start();
+            Flyway.configure().dataSource(db.dataSource()).load().migrate();
+            try (var ctx = serviceContext(db); var pool = Executors.newFixedThreadPool(2)) {
+                register(ctx, from, first, second);
+                var grants = ctx.getBean(DeliveryGrantService.class);
+                grants.protect(actor(first));
+                grants.protect(actor(second));
+                for (int i = 0; i < 9; i++) {
+                    grants.request(actor(from), first);
+                    grants.decline(actor(first), from);
+                }
+                var jdbc = ctx.getBean(JdbcTemplate.class);
+                Future<Boolean> a, b;
+                try (var gate = db.dataSource().getConnection(); var stmt = gate.prepareStatement("SELECT uuid FROM account WHERE uuid = ? FOR UPDATE")) {
+                    gate.setAutoCommit(false);
+                    stmt.setString(1, from);
+                    stmt.executeQuery().close();
+                    a = pool.submit(() -> attemptRequest(grants, from, first));
+                    b = pool.submit(() -> attemptRequest(grants, from, second));
+                    awaitBlocked(jdbc, 2);
+                    gate.commit();
+                }
+                assertNotEquals(a.get(10, TimeUnit.SECONDS), b.get(10, TimeUnit.SECONDS));
+                assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM delivery_request", Integer.class));
+            }
+            db.close();
+            db.start();
+            try (var ctx = serviceContext(db)) {
+                var grants = ctx.getBean(DeliveryGrantService.class);
+                assertFalse(attemptRequest(grants, from, second));
+                assertTrue(grants.protectedInbox(actor(first)));
+                assertEquals(1, grants.incoming(actor(first)).size() + grants.incoming(actor(second)).size());
+            }
+        }
+    }
+
+    private static boolean attemptRequest(DeliveryGrantService grants, String sender, String recipient) throws DigitalException {
+        try {
+            grants.request(actor(sender), recipient);
+            return true;
+        } catch (DigitalException e) {
+            assertEquals(HttpStatus.TOO_MANY_REQUESTS, e.getStatusCode());
+            return false;
+        }
+    }
+
     private static void assertAccountFull(PhotoQueueService queue, String sender, String recipient) {
         var over = new Transfer(sender, recipient, UUID.randomUUID(), new byte[]{1});
         assertEquals(HttpStatus.TOO_MANY_REQUESTS, assertThrows(DigitalException.class,
@@ -319,7 +411,7 @@ class PhotoPostgresCapacityTest {
     }
 
     private static AnnotationConfigApplicationContext serviceContext(PostgresCluster db, String... properties) {
-        return db.context(new Class<?>[]{AccountAccessPolicy.class, TransferLock.class, PhotoQueueService.class},
-                properties);
+        return db.context(new Class<?>[]{AccountAccessPolicy.class, TransferLock.class, PhotoQueueService.class,
+                DeliveryGrantService.class}, properties);
     }
 }

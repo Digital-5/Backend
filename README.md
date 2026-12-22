@@ -1,8 +1,13 @@
 # Digital5 Backend
 
-Digital5 clients use this Spring Boot API to register by invitation, exchange
-prekey bundles and relay encrypted messages. The first member has the same
-rights as every other verified member. There is no approval queue or referral tree.
+Digital5 clients use this Spring Boot API to exchange prekey bundles and relay
+encrypted messages. Signup requires a one-time invitation code, not approval
+from an administrator. The first member has the same rights as every other
+verified member. There is no referral tree.
+
+An invitation grants account access, not permission to send to a protected
+inbox. Each recipient decides whether to protect their inbox and whose
+delivery requests to accept.
 
 ## Test and run locally
 
@@ -126,11 +131,71 @@ Only device `1` is supported. The JWT binds the sender and inbox to the caller.
 - `POST /messages` queues an `INITIAL` or `RATCHET` envelope for `recipientUserId`
   and `recipientDeviceId`. Include the `recipientIdentityKey` the message was encrypted for,
   also on retries: `409 IDENTITY_CHANGED` means the old session cannot be used. `content`
-  encodes version 1 protocol JSON in UTF-8.
+  encodes version 1 protocol JSON in UTF-8. Success is **201** with the queued
+  envelope, including its positive ID. An empty 2xx response is not confirmation.
 - `GET /messages` returns up to 50 pending envelopes for the caller.
   `DELETE /messages/{id}` acknowledges and removes one from that inbox.
+  Fetching does not free space. Each recipient may queue up to `text.queue.recipient-count`
+  envelopes (default 128) and `text.queue.recipient-bytes` stored base64 content bytes
+  (default 4 MiB). New enqueues exceeding either limit return HTTP 429 `INBOX_FULL`;
+  accepted envelopes are not expired or evicted, even when a limit is lowered.
+- `GET /messages/{id}/sender-identity` returns only `{"identityKey":"…"}` with
+  `Cache-Control: no-store` for the caller’s own pending `INITIAL`. Compare this **current**
+  key with the incoming identity before accepting a new pin. This read needs no reverse grant,
+  consumes no prekeys, and grants no permission to send. Other recipients’ envelopes,
+  `RATCHET` envelopes and acknowledged IDs return 404.
 
 The legacy `POST /messages/send` and `POST /messages/get` still return HTTP 501.
+
+### Retrying a text POST
+
+Authenticated `GET /messages/capabilities` returns `{"idempotentText":true,"retryWindowSeconds":86400}`.
+Only opt in when the relay advertises it. Send `Idempotency-Key` (a canonical lowercase UUID v4) and
+`X-Message-Created-At` (decimal Unix epoch milliseconds) together. Omitting both retains the original
+non-idempotent POST. Missing, duplicate or malformed headers, or a clock more than 60 seconds ahead, return 400.
+
+Keep the original headers, recipient, identity pin, type and exact Base64 content. An authorized retry returns
+the original 201 envelope even after ACK, without queueing mail or triggering another push. The sender-scoped ID
+cannot be rebound during the retry window (`409 IDEMPOTENCY_CONFLICT`); a stale recipient pin still returns
+`409 IDENTITY_CHANGED`. The deadline is 24 hours from creation or first acceptance, whichever comes first.
+At or after the deadline, an unchanged request returns `410 RETRY_WINDOW_EXPIRED`, even after receipt cleanup.
+Report uncertain delivery; do not change the timestamp, send ID or ciphertext to retry.
+
+Receipt lookup checks the current grant, identity generations and recipient pin under the same account locks as new sends. A revoked sender cannot replay. A matching, still-authorized retry does not need free quota, even after ACK or when the inbox is full.
+
+`429 INBOX_FULL` rejects a new enqueue. Wait for the recipient to free space, then retry the same operation within its original window. Do not start the clock while waiting for permission to fetch the first bundle.
+
+ACK deletes the queued ciphertext. The separate receipt retains only a request digest and result metadata;
+expiry never removes unread envelopes. The sweeper deletes at most 256 eligible receipts per pass
+(`text.retry.sweep-delay-ms`, default 1000). A receipt for a fast client clock remains until the original
+creation timestamp is too old for first admission, but this does not extend its replay deadline.
+
+### Who can send to an inbox
+
+Account access is required regardless of inbox settings. Existing and new inboxes start in legacy mode: no grant is inferred from history, and a client without request management can keep fetching keys and exchanging mail with other legacy inboxes. Only the recipient can opt in. Routes use the normal bearer token and canonical lowercase account UUIDs.
+
+| Route | Success |
+|---|---|
+| `GET /delivery-grants/settings` | 200 `{"protectedInbox":false}` or `true` in the same object. |
+| `PUT /delivery-grants/settings` with JSON `{"protectedInbox":true}` | 200 `{"protectedInbox":true}`. Idempotent, no downgrade; `false` is rejected. |
+| `POST /delivery-requests/{recipientId}` | Empty body, no query parameters. 204 is not evidence of consent. No message or prekey is sent. |
+| `GET /delivery-requests` | 200 array of incoming `{"senderId":"uuid","username":"name","requestId":"uuid"}` records. |
+| `PUT /delivery-requests/{senderId}/accept/{requestId}` | 204. Accept only the listed pending request. |
+| `PUT /delivery-grants/{senderId}` | 204. Explicit profile grant, removing any pending request or block. One way only. |
+| `GET /delivery-grants/{senderId}` | 200 `{"allowed":true}` or `false` in the same object: explicit inbound permission. |
+| `DELETE /delivery-requests/{senderId}` | 204. Decline without blocking or granting. |
+| `PUT /delivery-requests/{senderId}/block` | 204. Remove any grant, suppress future requests and stop new admissions, including in legacy mode. |
+| `DELETE /delivery-grants/{senderId}` | 204. Revoke permission; do not remove a block. |
+
+Repeated requests keep their ID while pending. A replacement request has a new ID, even for the same sender. After acceptance, decline, block or a phone move, an old approval returns `409 STALE_DELIVERY_REQUEST`. Refresh the list and require a fresh decision. Never retry an approval as a profile grant.
+
+Requests from senders without app access are hidden and cannot be accepted. Suspension alone does not remove a request or change its ID. A recipient can still decline, block or revoke permission for an inactive sender.
+
+Requests carry no text or attachment. Repeated, blocked, already granted or legacy-target requests return the same empty success within budget. The sender can make 10 valid-target attempts per hour across recipients, including repeats. A protected inbox holds at most 64 pending requests; excess work gets 429, without evicting requests. Declining does not refund a sender's budget. No push event is sent for a contact request.
+
+For a protected recipient, an unapproved sender gets 403 before consuming a prekey, enqueuing an envelope or admitting a new photo. Photo capability and identity pins remain separate requirements. A block or revocation does not recall pending messages or prevent fetch, ACK, or a matching retry of an accepted photo. A completed move invalidates all grants and pending requests involving either replaced identity; opt-in and blocks remain with the account. A new identity requires fresh permission, not a history-based re-grant. These account-ID relationships are visible to the relay, not anonymous delivery.
+
+**Loopback release smoke:** With Java 21, offline Maven 3.9, Node ≥20.19 and the built sibling `SignalProtocolReactLib` (`e241545`), run `python3 scripts/run-delivery-smoke.py` from Backend. For a non-default cache, pass `--maven-repo DIR` and, if needed, `--maven-settings FILE` pointing to credential-free mirror settings. `SIGNAL_LIB_DIR` can override the sibling. Only `PASS delivery-smoke` counts: it requires both the real Node client verdict and one unskipped JUnit test against disposable H2. No live relay or application configuration is used.
 
 ### Private photo transfers
 
@@ -146,11 +211,13 @@ The normal inbox carries the encrypted **description** of a photo, not the image
 
 Use the same recipient identity for the binary PUT, descriptor envelope and their retries. The binary PUT requires the canonical Base64 protocol identity (33 decoded bytes, `0x05` prefix). A missing or malformed pin is a bad request; a stale pin returns `409 IDENTITY_CHANGED`, even on a retry. Stop the old job rather than substituting a new pin. A matching retry returns the original transfer metadata without another charge.
 
-During an account transfer, new photo uploads (including retries) in either direction and capability changes return `423 ACCOUNT_TRANSFER_IN_PROGRESS`. The old phone can still download and acknowledge its inbox. Approval returns `409 PENDING_MESSAGES` until inbound envelopes are drained and inbound photo bytes are acknowledged or expire. A photo uploaded without a usable descriptor may have to expire; canceling the transfer allows message delivery to resume. Canceling, timeout or failed completion does not clear opt-in.
+New clients send `X-Photo-Staged: true` on the binary PUT. The bytes count against quota but cannot be downloaded or acknowledged until the encrypted descriptor is queued. Send `X-Photo-Transfer-Id: <transferId>` on the descriptor's `POST /messages` and every retry, **without** text retry headers. The relay can correlate this ID with the upload, not read the encrypted descriptor. Admission commits both changes together. A rejected descriptor leaves a staged upload private; a repeated PUT never changes its original staging mode.
+
+During a move, photo uploads (including retries) in either direction and capability changes return `423 ACCOUNT_TRANSFER_IN_PROGRESS`. The old phone can still download and acknowledge its inbox. Approval returns `409 PENDING_MESSAGES` until inbound envelopes are drained and accepted inbound photos are acknowledged or expire. Unlinked staged uploads do not block approval. Completion releases their bytes in both directions; cancellation or timeout does not. Legacy uploads without the staging header are immediately accepted and can still block a move until expiry if the descriptor is missing.
 
 A completed move requires fresh photo opt-in. The replacement phone cannot inherit downloads, acknowledgments or sender receipts from its predecessor. Previously accepted outgoing bytes remain available to the original recipient until acknowledgment or expiry; the account's quota does not reset on a move. The photo blob itself uses a per-photo key; the identity-bound protocol envelope carries the key and proof.
 
-The maximum encrypted body is 2 MiB including encryption overhead. Pending ciphertext across the service is capped at **100 GiB** (107,374,182,400 bytes). Reject new work at capacity rather than evicting accepted transfers. The quota is not a filesystem size guarantee: provision separate headroom for indexes, database overhead, WAL and backups. Pictures expire **14 days from first acceptance**; repeating an upload is not a TTL extension. Acknowledgment or expiry releases the live payload, not copies in historical backups. Define backup retention separately and use HTTPS, including at the reverse proxy.
+The maximum encrypted body is 2 MiB including encryption overhead. Pending ciphertext across the service is capped at **100 GiB** (107,374,182,400 bytes). Reject new work at capacity rather than evicting accepted transfers. The quota is not a filesystem size guarantee: provision separate headroom for indexes, database overhead, WAL and backups. Pictures expire **14 days from the first successful upload**; neither a retry nor descriptor admission extends the deadline. Acknowledgment or expiry releases the live payload, not copies in historical backups. Define backup retention separately and use HTTPS, including at the reverse proxy.
 
 Each account shares **10 GiB** (10,737,418,240 bytes) across all its pending incoming and outgoing pictures. A self-send counts once. Each transfer also counts only once toward the server-wide cap. The server measures actual encrypted bytes, not a size claimed by the client. `photo.queue.user-bytes` can lower the per-account ceiling but cannot raise it. The separate incoming mailbox and sender-to-recipient limits still apply. Exceeding an account or mailbox allowance returns HTTP 429; exhausting the shared server capacity returns 507. Neither evicts an existing picture. Download alone does not free capacity; verified receipt or expiry does. This is a server queue limit, not a cap on local chat history.
 
@@ -181,9 +248,18 @@ shutdown. Never connect the old image to the restored database.
   and sequence positions.
 
 Stop all old writers before cutover. Rehearse on the managed or V1-baselined
-copy. Verify Flyway history through [V14](src/main/resources/db/migration/V14__invite_only_access.sql),
-row counts, readiness and real client-signed `GET /account/status` and
-`GET /account/access` calls before routing traffic.
+copy. Start the new app there and verify Flyway history through
+[V14](src/main/resources/db/migration/V14__invite_only_access.sql):
+
+- V8 adds delivery grants and V9 adds text retry receipts. **There is no V10.**
+- V11 adds protected inboxes, requests and blocks. V12 assigns existing
+  requests distinct IDs and preserves blocks.
+- V13 adds staged photo uploads. Existing uploads remain accepted.
+- V14 enforces invitation-only admission and adds suspension controls.
+
+If importing a V8-only deployment that enforced grants for every inbox, keep
+writes stopped and mark **all** its existing inboxes protected before resuming
+delivery. V8 has no per-account opt-in marker.
 
 V14 seals setup if **any** accounts exist. Only pending accounts present at
 cutover get seven days of continued app use. They cannot issue invitations
@@ -212,10 +288,23 @@ Check that exactly one row changed. Use `FALSE` to lift it. The previous status,
 keys and queued data are preserved. Suspension stops new invitations but cannot
 identify or cancel anonymous codes already shared.
 
-For rollback, keep traffic closed until a compatible build enforces admission
-and suspensions. Restore a verified backup to a separate database if needed;
-reconcile restrictions and consumed invitations before reopening. Never run
-the old open-registration build against the migrated database.
+**Before routing traffic**, check row counts, readiness and real client-signed
+`GET /account/status` and `GET /account/access` calls. Deploy the enforcing
+backend to every instance before enabling the new client. Forward both
+`X-Photo-Staged` and `X-Photo-Transfer-Id`. Never route staged transfers to a
+build that ignores either header.
+
+**Rollback:** Stop new writes, including registration, prekey bundle issuance,
+sends and uploads. Keep authenticated fetch and ACK available for accepted
+mail only through a schema-compatible build that enforces account access,
+suspensions and inbox policy on every serving instance. If none is available,
+keep traffic closed. Never run the old open-registration build against the
+migrated database or downgrade to a pre-grants relay after any inbox opts in.
+
+If needed, restore the verified backup to a separate database. Reconcile
+account restrictions, sealed setup, consumed or revoked invitations and
+delivery permissions before reopening. Do not overwrite current inbox opt-ins
+or blocks with older policy data.
 
 ## Production
 

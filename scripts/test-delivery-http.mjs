@@ -1,0 +1,148 @@
+// Run via run-delivery-smoke.py (ProtocolInteropTest's own random-port H2), or --crypto-only.
+import assert from 'node:assert/strict';
+import {randomBytes, randomUUID} from 'node:crypto';
+import {writeFileSync} from 'node:fs';
+import {isAbsolute, resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {registrationFields} from './test-invites.mjs';
+
+let lib, base, phase = 'setup', httpStatus;
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const first = Buffer.from('synthetic first text'), second = Buffer.from('synthetic follow-up');
+
+async function device(n) {
+    const identity = lib.generateIdentity(), signedPreKey = lib.generateSignedPreKey(identity, 1);
+    const fallback = await lib.generateLastResortKemPreKey(identity, 1);
+    const ec = lib.generateOneTimePreKeys(1, n), kem = await lib.generateOneTimeKemPreKeys(identity, 2, n);
+    return {identity, signedPreKey, ec, kem, upload: lib.toPublicUpload(identity, signedPreKey, fallback, ec, kem)};
+}
+function prepared(b, msg) {
+    // Freeze the exact wire bytes and the original creation time *before* the first POST.
+    return {body: JSON.stringify({recipientUserId: b.id, recipientDeviceId: 1,
+        recipientIdentityKey: b.upload.identityKey, type: lib.messageType(msg), content: lib.serializeMessage(msg)}),
+        headers: {'Idempotency-Key': randomUUID(), 'X-Message-Created-At': String(Date.now())}};
+}
+async function openFirst(b, content) {
+    const msg = lib.deserializeMessage(content);
+    const opened = await lib.pqxdhRespond(b.identity, {signedPreKey: b.signedPreKey,
+        oneTimePreKey: b.ec.find(k => k.id === msg.oneTimePreKeyId), kemPreKey: b.kem.find(k => k.id === msg.kemPreKeyId)}, msg);
+    assert(Buffer.from(opened.plaintext).equals(first));
+    return opened.session;
+}
+async function openSecond(session, content) {
+    const opened = await lib.decrypt(session, lib.deserializeMessage(content));
+    assert(Buffer.from(opened.plaintext).equals(second));
+}
+async function cryptoOnly() {
+    const a = await device(0), b = await device(1); b.id = randomUUID();
+    const bundle = {...b.upload, oneTimePreKey: b.upload.oneTimePreKeys[0], kemPreKey: {...b.upload.oneTimeKemPreKeys[0], lastResort: false}};
+    const init = await lib.pqxdhInitiate(a.identity, bundle, first);
+    const session = await openFirst(b, JSON.parse(prepared(b, init.initialMessage).body).content);
+    const next = await lib.encrypt(init.session, second);
+    await openSecond(session, JSON.parse(prepared(b, next.message).body).content);
+}
+async function req(method, path, user, status = 200, {body, headers} = {}) {
+    const r = await fetch(base + path, {method, redirect: 'error', signal: AbortSignal.timeout(10_000), body,
+        headers: {...headers, ...(body && {'Content-Type': 'application/json'}),
+            ...(user && {Authorization: `Bearer ${lib.createAuthToken(user.identity, user.id, undefined, 600)}`})}});
+    if (![status].flat().includes(r.status)) { httpStatus = r.status; throw Error(); }
+    return r;
+}
+async function register(n, inviter) {
+    const u = await device(n);
+    const invite = inviter && await req('POST', '/account/invites', inviter);
+    const fields = await registrationFields(invite);
+    const r = await req('POST', '/account/register', null, 200, {body: JSON.stringify({
+        username: `smoke${randomBytes(8).toString('hex')}`, ...fields, ...u.upload,
+    })});
+    u.id = r.headers.get('content-type')?.includes('application/json') ? await r.json() : (await r.text()).trim();
+    assert(uuid.test(u.id)); return u;
+}
+async function smoke() {
+    phase = 'accounts';
+    const a = await register(1), b = await register(2, a); assert.notEqual(a.id, b.id);
+    const get = async (p, u) => (await req('GET', p, u)).json();
+    const list = async p => { const rows = await get(p, b); assert(Array.isArray(rows)); return rows; };
+    const count = async (n, user = b) => { const c = await get('/keys/count', user); assert(c.oneTimePreKeys === n && c.oneTimeKemPreKeys === n); };
+    const settings = '/delivery-grants/settings', requests = '/delivery-requests', grant = `/delivery-grants/${a.id}`;
+    const bundlePath = `/keys/${b.id}/1/bundle`, mail = '/messages';
+    const post = (item, status) => req('POST', mail, a, status, item);
+    const one = async item => {
+        const rows = await list(mail); assert.equal(rows.length, 1);
+        const [e] = rows, wire = JSON.parse(item.body);
+        assert(Number.isSafeInteger(e.id) && e.id > 0 && e.senderUserId === a.id && e.recipientUserId === b.id);
+        assert(e.content === wire.content && e.type === wire.type); return e;
+    };
+    phase = 'opt-in';
+    assert.equal((await get('/messages/capabilities', a)).idempotentText, true);
+    await req('PUT', settings, b, 200, {body: '{"protectedInbox":true}'});
+    await req('PUT', settings, a, 200, {body: '{"protectedInbox":true}'}); // No reverse grant.
+
+    phase = 'pending-request';
+    await req('POST', `${requests}/${b.id}`, a, 204);
+    const pending = await list(requests); assert(pending.length === 1 && pending[0].senderId === a.id);
+    assert.match(pending[0].requestId, uuid);
+    const accept = `${requests}/${a.id}/accept/${pending[0].requestId}`;
+    await req('GET', bundlePath, a, 403); await count(2); // A request is not consent.
+    // A sender may already know Bob's public fallback bundle. Lack of a fresh prekey is not a text gate.
+    const cached = await lib.pqxdhInitiate(a.identity, {...b.upload, oneTimePreKey: null}, first);
+    await post(prepared(b, cached.initialMessage), 403); assert.equal((await list(mail)).length, 0);
+
+    phase = 'accept';
+    await req('PUT', accept, b, 204); assert.equal((await list(requests)).length, 0);
+    const bundle = await get(bundlePath, a); assert.equal(bundle.identityKey, b.upload.identityKey);
+    assert(bundle.oneTimePreKey && bundle.kemPreKey.lastResort === false); await count(1);
+
+    phase = 'enqueue-ack';
+    const init = await lib.pqxdhInitiate(a.identity, bundle, first), saved = prepared(b, init.initialMessage);
+    await (await post(saved, 201)).arrayBuffer(); // Lose the response; recover the ID from Bob's inbox.
+    const original = await one(saved);
+    assert.equal(original.type, 'INITIAL');
+
+    phase = 'revoke';
+    await req('DELETE', grant, b, 204);
+    assert.equal((await (await req('PUT', accept, b, 409)).json()).code, 'STALE_DELIVERY_REQUEST');
+    await req('GET', bundlePath, a, 403); await count(1);
+    const fresh = prepared(b, (await lib.encrypt(init.session, second)).message);
+    await post(fresh, 403); await post({body: fresh.body}, 403); // With and without retry headers.
+
+    phase = 'drain-after-revoke';
+    assert.deepEqual(await one(saved), original);
+    const identityPath = `${mail}/${original.id}/sender-identity`, reverseBundle = `/keys/${a.id}/1/bundle`;
+    await req('GET', reverseBundle, b, 403); await count(1, a);
+    await req('GET', identityPath, a, 404);
+    const identity = await req('GET', identityPath, b);
+    assert.match(identity.headers.get('cache-control') ?? '', /\bno-store\b/);
+    assert.deepEqual(await identity.json(), {identityKey: a.upload.identityKey});
+    await req('GET', reverseBundle, b, 403); await count(1, a);
+    const session = await openFirst(b, original.content);
+    const reply = prepared(a, (await lib.encrypt(session, second)).message);
+    assert.equal(JSON.parse(reply.body).type, 'RATCHET');
+    await req('POST', mail, b, 403, reply); // Permission to receive is not permission to reply.
+    await req('DELETE', `${mail}/${original.id}`, b, 204);
+    await req('GET', identityPath, b, 404);
+
+    phase = 'authorized-replay';
+    await post(saved, 403); // Even a post-ACK receipt is subject to current consent.
+    await req('PUT', grant, b, 204);
+    assert.deepEqual(await (await post(saved, 201)).json(), original);
+    assert.deepEqual(await list(mail), []);
+}
+
+const [arg, ...extra] = process.argv.slice(2), offline = arg === '--crypto-only';
+let verdict;
+try {
+    assert(!extra.length && isAbsolute(process.env.SIGNAL_LIB_DIR ?? ''));
+    if (!offline) {
+        assert(process.env.D5_QA_RESULT && /^\d{1,5}$/.test(arg) && +arg > 0 && +arg <= 65535);
+        base = `http://127.0.0.1:${+arg}/api/v1`;
+    }
+    lib = await import(pathToFileURL(resolve(process.env.SIGNAL_LIB_DIR, 'dist/index.js')).href);
+    if (offline) { phase = 'crypto-only'; await cryptoOnly(); verdict = 'PASS crypto-only (no HTTP)'; }
+    else { await smoke(); verdict = 'PASS delivery-smoke'; }
+} catch {
+    // No thrown object, response bodies, request paths, assertion operands, or stack traces in diagnostics.
+    verdict = `FAIL ${phase}${httpStatus ? ` HTTP ${httpStatus}` : ''}`; process.exitCode = 1;
+}
+if (!offline && process.env.D5_QA_RESULT) writeFileSync(process.env.D5_QA_RESULT, verdict, {flag: 'wx', mode: 0o600});
+console.log(verdict);

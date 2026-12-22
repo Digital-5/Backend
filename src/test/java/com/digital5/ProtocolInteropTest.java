@@ -54,8 +54,11 @@ class ProtocolInteropTest {
 
     private void runNode(Path script, String argument) throws Exception {
         String invitation = invites.next();
+        // Surefire reserves the fork's stdout for its test-report channel.
         Process process = new ProcessBuilder("node", script.toAbsolutePath().toString(), argument)
-                .redirectOutput(ProcessBuilder.Redirect.INHERIT).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.INHERIT)
+                .start();
         try {
             try (var input = process.outputWriter()) {
                 input.write(invitation);
