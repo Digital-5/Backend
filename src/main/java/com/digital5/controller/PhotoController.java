@@ -54,7 +54,7 @@ public class PhotoController {
         String recipientId = uuid(recipient).toString();
         if (!HEX_32_BYTES.matcher(hash).matches()) throw badRequest("Invalid receipt hash.");
         if (staged != null && !"true".equals(staged)) throw badRequest("Invalid photo staging header.");
-        byte[] ciphertext = readBounded(request, MAX_CIPHERTEXT);
+        byte[] ciphertext = BoundedBody.read(request, MAX_CIPHERTEXT);
         if (ciphertext.length == 0) throw badRequest("Expected photo ciphertext.");
         return photos.upload(account, recipientId, recipientIdentityKey, transfer, ciphertext, hash, staged != null);
     }
@@ -77,7 +77,7 @@ public class PhotoController {
     public void acknowledge(@AuthenticationPrincipal AccountEntity account, @PathVariable String id,
                             HttpServletRequest request) throws IOException, DigitalException {
         UUID transfer = uuid(id);
-        byte[] body = readBounded(request, MAX_RECEIPT_JSON);
+        byte[] body = BoundedBody.read(request, MAX_RECEIPT_JSON);
         JsonNode object;
         try {
             object = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
@@ -93,14 +93,6 @@ public class PhotoController {
         photos.acknowledge(account, transfer, receipt);
     }
 
-    private static byte[] readBounded(HttpServletRequest request, int max) throws IOException, DigitalException {
-        if (request.getContentLengthLong() > max) throw tooLarge();
-        // Content-Length is optional. Probe one byte beyond the limit, never buffer the rest.
-        byte[] body = request.getInputStream().readNBytes(max + 1);
-        if (body.length > max) throw tooLarge();
-        return body;
-    }
-
     static UUID uuid(String value) throws DigitalException {
         try {
             UUID parsed = UUID.fromString(value);
@@ -113,9 +105,5 @@ public class PhotoController {
 
     private static DigitalException badRequest(String message) {
         return new DigitalException(HttpStatus.BAD_REQUEST, message);
-    }
-
-    private static DigitalException tooLarge() {
-        return new DigitalException(HttpStatus.PAYLOAD_TOO_LARGE, "Request body is too large.");
     }
 }

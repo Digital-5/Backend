@@ -109,6 +109,49 @@ as hex: 64 characters for `identityKey`, `preKey` and
 For `preKeySignature`, `keyKemSignature` and `oneTimeKemSignature`, sign the
 **decoded bytes** of `preKey`, `kemKey` and `oneTimeKemKey`, respectively, not the hex text.
 
+### Move an account with encrypted chat history
+
+Use JSON under `/api/v1/account/transfer`. The old phone starts with authenticated
+`POST /challenge` and gets `{transferId, nonce, expiresAt}`. The account is locked
+for up to ten minutes from that challenge. Drain and acknowledge incoming messages
+and accepted photos before approval (`409 PENDING_MESSAGES`).
+
+1. **Old phone, authenticated:** `POST /approve-history` with
+   `{transferId, newIdentityKey, signature, ciphertext, receiptHash}` returns `204`.
+   Use canonical standard Base64 for the new protocol identity, signature and
+   encrypted archive (73–8,388,680 decoded bytes). Generate a fresh 32-byte random
+   receipt, include it inside the encrypted archive and retain it locally.
+   `receiptHash` is lowercase hex SHA-256 of those raw bytes. Sign the following
+   UTF-8 fields with the current identity, separated by single LF bytes with no
+   trailing LF: `D5-ACCOUNT-TRANSFER-v2`, `userId`, `transferId`, `nonce`,
+   `newIdentityKey`, `receiptHash`, lowercase hex SHA-256 of the **decoded** ciphertext.
+2. **New phone, anonymous:** `POST /history` with `{identityKey}` returns
+   `{userId, username, transferId, ciphertext}` for that active history approval,
+   otherwise `404`. Fetch does not consume the archive. Anyone with that public
+   key can fetch the encrypted bytes and account metadata. Never send the decryption key.
+3. **New phone, anonymous:** only after verifying and saving the history, send
+   `POST /complete-history` with `{upload, receipt, transferId}`. `upload` is a
+   [`KeyUpload`](src/main/java/com/digital5/data/models/ProtocolWire.java) for the
+   approved identity; `receipt` is the 64-character lowercase hex proof. Success
+   returns `{userId, username}`, rotates keys and removes the archive.
+4. **Either phone, anonymous:** `POST /receipt` with `{transferId}` returns
+   `{receipt}` for 24 hours after successful history completion, otherwise `404`.
+   Compare the returned proof to the locally held receipt before clearing old data
+   or recovering a lost completion response. Authentication failure alone is not proof.
+
+History and receipt responses use `Cache-Control: no-store`. The live database
+holds at most one archive per account. Another challenge or authenticated
+`DELETE /account/transfer` removes it. Expiry blocks access immediately; a
+minute sweep deletes expired transfers and completion proofs. Only the hash is
+stored before completion. The separate proof table has no account or identity.
+Backups and WAL have independent retention. Keep request and response bodies
+out of logs. Allow up to 11,189,004 request bytes for `/approve-history` at the
+proxy, 512 KiB for `/complete-history` and 4 KiB for `/history` and `/receipt`.
+
+Legacy pairing uses `/approve` and `/complete` without history. The two
+completion routes are not interchangeable. Upgrade all serving instances
+before enabling history transfers; older builds do not enforce the proof.
+
 ## Protocol relay
 
 For protocol registration, send `username`, `inviteCode` and `registrationId` alongside the
@@ -249,13 +292,14 @@ shutdown. Never connect the old image to the restored database.
 
 Stop all old writers before cutover. Rehearse on the managed or V1-baselined
 copy. Start the new app there and verify Flyway history through
-[V14](src/main/resources/db/migration/V14__invite_only_access.sql):
+[V15](src/main/resources/db/migration/V15__account_transfer_history.sql):
 
 - V8 adds delivery grants and V9 adds text retry receipts. **There is no V10.**
 - V11 adds protected inboxes, requests and blocks. V12 assigns existing
   requests distinct IDs and preserves blocks.
 - V13 adds staged photo uploads. Existing uploads remain accepted.
 - V14 enforces invitation-only admission and adds suspension controls.
+- V15 adds temporary encrypted account history and completion receipts.
 
 If importing a V8-only deployment that enforced grants for every inbox, keep
 writes stopped and mark **all** its existing inboxes protected before resuming

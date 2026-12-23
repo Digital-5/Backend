@@ -28,8 +28,10 @@ public class SecurityConfig {
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.POST, "/account/register").permitAll()
-                        // The new phone has no registered key yet; the request proves itself.
-                        .requestMatchers(HttpMethod.POST, "/account/transfer/complete").permitAll()
+                        // The new phone has no registered key yet; the old key stops working on completion.
+                        .requestMatchers(HttpMethod.POST, "/account/transfer/complete",
+                                "/account/transfer/history", "/account/transfer/complete-history",
+                                "/account/transfer/receipt").permitAll()
                         .requestMatchers(HttpMethod.GET, "/actuator/health/readiness").permitAll()
                         .anyRequest().authenticated()
                 )

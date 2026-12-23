@@ -10,6 +10,7 @@ import com.digital5.repository.ProtocolDeviceRepository;
 import com.digital5.repository.ProtocolOneTimeKeyRepository;
 import com.digital5.service.AccountTransferService;
 import com.digital5.service.TestInvites;
+import com.digital5.service.TransferHistoryStore;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyGenerationParameters;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyPairGenerator;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMParameters;
@@ -26,18 +27,21 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -67,6 +71,7 @@ class AccountTransferIntegrationTest {
     @Autowired private ProtocolDeviceRepository devices;
     @Autowired private ProtocolOneTimeKeyRepository oneTimes;
     @Autowired private AccountTransferRepository transfers;
+    @Autowired private TransferHistoryStore historyStore;
     @Autowired private org.springframework.transaction.support.TransactionTemplate transactions;
 
     @Autowired private JdbcTemplate jdbc;
@@ -639,6 +644,162 @@ class AccountTransferIntegrationTest {
         send(post("account/transfer/challenge", alice, Map.of()), 200);
         send(postAnonymous("account/transfer/complete", keyUpload(replacement.identity())), 404);
         send(get("account/status", alice), 200);
+    }
+
+    private static final String RECEIPT = "ab".repeat(32);
+    private static final String APPROVE_HISTORY = "account/transfer/approve-history";
+    private static final String HISTORY = "account/transfer/history";
+    private static final String COMPLETE_HISTORY = "account/transfer/complete-history";
+    private static final String RECEIPT_LOOKUP = "account/transfer/receipt";
+
+    private Map<String, String> historyApproval(JsonNode challenge, Phone replacement, byte[] ciphertext)
+            throws Exception {
+        String id = challenge.get("transferId").asString();
+        var digest = MessageDigest.getInstance("SHA-256");
+        var hex = HexFormat.of();
+        var receiptHash = hex.formatHex(digest.digest(hex.parseHex(RECEIPT)));
+        var message = String.join("\n", "D5-ACCOUNT-TRANSFER-v2", alice.userId(), id,
+                challenge.get("nonce").asString(), replacement.identityKey(), receiptHash,
+                hex.formatHex(digest.digest(ciphertext)));
+        return Map.of("transferId", id, "newIdentityKey", replacement.identityKey(),
+                "signature", sign(alice.seed(), message.getBytes(StandardCharsets.UTF_8)),
+                "ciphertext", B64.encodeToString(ciphertext), "receiptHash", receiptHash);
+    }
+
+    private JsonNode noStore(HttpRequest request) throws Exception {
+        var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode());
+        assertTrue(response.headers().firstValue("Cache-Control").orElseThrow().contains("no-store"));
+        return read(response.body());
+    }
+
+    private int storedHistory(String transferId) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM account_transfer_history WHERE transfer_id = ?",
+                Integer.class, transferId);
+    }
+
+    @Test
+    void signedHistoryRequiresItsOwnReceiptAndOnlySuccessfulRotationPublishesProof() throws Exception {
+        var replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        var challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        var archive = new byte[73];
+        RANDOM.nextBytes(archive);
+        var approval = historyApproval(challenge, replacement, archive);
+        String id = approval.get("transferId");
+        var lookup = postAnonymous(HISTORY, Map.of("identityKey", replacement.identityKey()));
+        var proof = postAnonymous(RECEIPT_LOOKUP, Map.of("transferId", id));
+        send(lookup, 404);
+        send(postAnonymous(APPROVE_HISTORY, approval), 403);
+        for (var field : Map.of("ciphertext", B64.encodeToString(new byte[73]),
+                "receiptHash", "ff".repeat(32),
+                "signature", approval(alice, challenge, replacement.identityKey(), alice.seed()).get("signature"))
+                .entrySet()) {
+            var changed = new HashMap<>(approval);
+            changed.put(field.getKey(), field.getValue());
+            send(post(APPROVE_HISTORY, alice, changed), 400);
+        }
+        send(post(APPROVE_HISTORY, alice, approval), 204);
+        send(post(APPROVE_HISTORY, alice, approval), 409);
+        send(postAnonymous(HISTORY, Map.of("identityKey", bob.identityKey())), 404);
+        jdbc.update("UPDATE account SET suspended = TRUE WHERE uuid = ?", alice.userId());
+        send(lookup, 404);
+        jdbc.update("UPDATE account SET suspended = FALSE WHERE uuid = ?", alice.userId());
+        var history = noStore(lookup);
+        assertEquals(Set.of("transferId", "userId", "username", "ciphertext"), history.propertyNames());
+        assertEquals(id, history.get("transferId").asString());
+        assertEquals(alice.userId(), history.get("userId").asString());
+        assertEquals(accounts.findById(alice.userId()).orElseThrow().getUsername(), history.get("username").asString());
+        assertTrue(approval.get("ciphertext").equals(history.get("ciphertext").asString()));
+
+        var upload = keyUpload(replacement.identity());
+        send(postAnonymous("account/transfer/complete", upload), 404);
+        for (String bad : List.of("00".repeat(32), RECEIPT.toUpperCase(), "ab")) {
+            send(postAnonymous(COMPLETE_HISTORY, Map.of("upload", upload, "receipt", bad, "transferId", id)), 400);
+        }
+        send(postAnonymous(COMPLETE_HISTORY, Map.of("upload", upload, "receipt", RECEIPT,
+                "transferId", UUID.randomUUID().toString())), 404);
+        var malformed = new HashMap<>(upload);
+        malformed.put("signedPreKey", keyUpload(bob.identity()).get("signedPreKey"));
+        send(postAnonymous(COMPLETE_HISTORY, Map.of("upload", malformed, "receipt", RECEIPT, "transferId", id)), 400);
+        send(get("account/status", alice), 200);
+        send(proof, 404);
+        assertEquals(1, storedHistory(id));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM account_transfer_receipt WHERE transfer_id = ?",
+                Integer.class, id));
+
+        var complete = postAnonymous(COMPLETE_HISTORY, Map.of("upload", upload, "receipt", RECEIPT, "transferId", id));
+        var moved = noStore(complete);
+        assertEquals(alice.userId(), moved.get("userId").asString());
+        assertEquals(history.get("username"), moved.get("username"));
+        assertEquals(0, storedHistory(id));
+        send(lookup, 404);
+        send(complete, 404);
+        send(get("account/status", replacement), 200);
+        send(get("account/status", alice), 400);
+        var result = noStore(proof);
+        assertEquals(Set.of("receipt"), result.propertyNames());
+        assertTrue(RECEIPT.equals(result.get("receipt").asString()));
+        jdbc.update("UPDATE account_transfer_receipt SET expires_at = 0 WHERE transfer_id = ?", id);
+        send(proof, 404);
+        historyStore.purgeExpired();
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM account_transfer_receipt WHERE transfer_id = ?",
+                Integer.class, id));
+    }
+
+    @Test
+    void legacyApprovalsCannotBeUsedAsHistoryAndRestartCancelExpiryRemoveTheArchive() throws Exception {
+        var replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        var lookup = postAnonymous(HISTORY, Map.of("identityKey", replacement.identityKey()));
+        var challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        send(post("account/transfer/approve", alice,
+                approval(alice, challenge, replacement.identityKey(), alice.seed())), 204);
+        send(lookup, 404);
+        var upload = keyUpload(replacement.identity());
+        send(postAnonymous(COMPLETE_HISTORY, Map.of("upload", upload, "receipt", RECEIPT,
+                "transferId", challenge.get("transferId").asString())), 404);
+
+        for (String action : List.of("restart", "cancel", "expire")) {
+            var fresh = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+            var approval = historyApproval(fresh, replacement, new byte[73]);
+            String id = approval.get("transferId");
+            send(post(APPROVE_HISTORY, alice, approval), 204);
+            assertEquals(1, storedHistory(id));
+            switch (action) {
+                case "restart" -> send(post("account/transfer/challenge", alice, Map.of()), 200);
+                case "cancel" -> send(endpoint("account/transfer", alice).DELETE().build(), 204);
+                case "expire" -> {
+                    jdbc.update("UPDATE account_transfer SET expires_at = 0 WHERE transfer_id = ?", id);
+                    send(lookup, 404);
+                    send(postAnonymous(COMPLETE_HISTORY,
+                            Map.of("upload", upload, "receipt", RECEIPT, "transferId", id)), 404);
+                    historyStore.purgeExpired();
+                }
+            }
+            assertEquals(0, storedHistory(id));
+            send(lookup, 404);
+            send(postAnonymous(RECEIPT_LOOKUP, Map.of("transferId", id)), 404);
+        }
+    }
+
+    @Test
+    void historyEnforcesCanonicalBase64DecodedBoundsAndChunkedRequestLimits() throws Exception {
+        var replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        var challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        var small = new HashMap<>(historyApproval(challenge, replacement, new byte[73]));
+        small.put("ciphertext", small.get("ciphertext").replace("=", ""));
+        send(post(APPROVE_HISTORY, alice, small), 400);
+        send(post(APPROVE_HISTORY, alice, historyApproval(challenge, replacement, new byte[72])), 400);
+        send(post(APPROVE_HISTORY, alice, historyApproval(challenge, replacement, new byte[8_388_681])), 400);
+        var large = historyApproval(challenge, replacement, new byte[8_388_680]);
+        send(post(APPROVE_HISTORY, alice, large), 204);
+        assertEquals(8_388_680, jdbc.queryForObject("""
+                SELECT OCTET_LENGTH(ciphertext) FROM account_transfer_history WHERE transfer_id = ?
+                """, Integer.class, large.get("transferId")));
+        byte[] padded = (json.writeValueAsString(Map.of("identityKey", replacement.identityKey()))
+                + " ".repeat(4096)).getBytes(StandardCharsets.UTF_8);
+        var chunked = HttpRequest.newBuilder(postAnonymous(HISTORY, Map.of()), (name, value) -> true)
+                .POST(HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(padded))).build();
+        send(chunked, 413);
     }
 
     // --- helpers ---
