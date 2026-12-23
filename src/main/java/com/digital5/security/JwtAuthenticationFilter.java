@@ -53,6 +53,19 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
         String authHeader = request.getHeader(AUTH_HEADER);
 
+        // Enforce unauthenticated channel isolation on anonymous credential & group routes:
+        // reject accidental Authorization headers without parsing or logging them.
+        if (isAnonymousOnlyRoute(request)) {
+            if (authHeader != null && !authHeader.isBlank()) {
+                response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
+                response.setContentType("application/json");
+                response.getWriter().write("{\"error\":\"Authorization header is forbidden on anonymous endpoints\"}");
+                return;
+            }
+            filterChain.doFilter(request, response);
+            return;
+        }
+
         if (authHeader != null && authHeader.startsWith(BEARER_PREFIX)) {
             String token = authHeader.substring(BEARER_PREFIX.length()).trim();
 
@@ -83,6 +96,17 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
 
         filterChain.doFilter(request, response);
+    }
+
+    private static boolean isAnonymousOnlyRoute(HttpServletRequest request) {
+        String path = request.getServletPath();
+        if (path == null) {
+            return false;
+        }
+        if (path.equals("/groups") || path.startsWith("/groups/")) {
+            return true;
+        }
+        return "POST".equalsIgnoreCase(request.getMethod()) && path.equals("/credentials/profile-key");
     }
 }
 

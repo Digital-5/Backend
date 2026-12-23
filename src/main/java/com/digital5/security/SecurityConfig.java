@@ -33,6 +33,9 @@ public class SecurityConfig {
                                 "/account/transfer/history", "/account/transfer/complete-history",
                                 "/account/transfer/receipt").permitAll()
                         .requestMatchers(HttpMethod.GET, "/actuator/health/readiness").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/credentials/params").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/credentials/profile-key").permitAll()
+                        .requestMatchers("/groups", "/groups/**").permitAll()
                         .anyRequest().authenticated()
                 )
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
