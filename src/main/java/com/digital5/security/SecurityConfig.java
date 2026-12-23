@@ -1,5 +1,6 @@
 package com.digital5.security;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -11,6 +12,7 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 
 @Configuration
 @EnableWebSecurity
+@ConditionalOnWebApplication
 public class SecurityConfig {
 
     private final JwtAuthenticationFilter jwtAuthenticationFilter;
@@ -25,7 +27,7 @@ public class SecurityConfig {
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers("/account/register").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/account/register").permitAll()
                         // The new phone has no registered key yet; the request proves itself.
                         .requestMatchers(HttpMethod.POST, "/account/transfer/complete").permitAll()
                         .requestMatchers(HttpMethod.GET, "/actuator/health/readiness").permitAll()

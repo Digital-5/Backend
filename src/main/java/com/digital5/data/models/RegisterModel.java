@@ -13,6 +13,10 @@ import java.util.List;
 @Getter
 public class RegisterModel {
 
+    private String inviteCode;
+
+    private String registrationId;
+
     @NotNull
     @NotBlank
     private String username;

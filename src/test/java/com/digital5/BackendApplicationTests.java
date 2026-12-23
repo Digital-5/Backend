@@ -30,8 +30,9 @@ class BackendApplicationTests {
     @Test
     @Transactional
     void usernameLookupFindsOnlyMessagingAccountsAndRejectsSelf() throws DigitalException {
-        accounts.save(new AccountEntity("bob-id", "Bob123", (short) 0, 0));
-        accounts.save(new AccountEntity("legacy-id", "legacy", (short) 0, 0));
+        accounts.save(new AccountEntity("alice-id", "alice", (short) 1, 0));
+        accounts.save(new AccountEntity("bob-id", "Bob123", (short) 1, 0));
+        accounts.save(new AccountEntity("legacy-id", "legacy", (short) 1, 0));
         devices.save(new ProtocolDevice("bob-id", new KeyUpload("identity",
                 new SignedEcPreKey(1L, "ec", "signature"), new KemPreKey(1L, "kem", "signature", true),
                 List.of(), List.of())));

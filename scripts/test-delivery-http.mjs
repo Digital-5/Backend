@@ -4,6 +4,7 @@ import {randomBytes, randomUUID} from 'node:crypto';
 import {writeFileSync} from 'node:fs';
 import {isAbsolute, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {registrationFields} from './test-invites.mjs';
 
 let lib, base, phase = 'setup', httpStatus;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -47,15 +48,19 @@ async function req(method, path, user, status = 200, {body, headers} = {}) {
     if (![status].flat().includes(r.status)) { httpStatus = r.status; throw Error(); }
     return r;
 }
-async function register(n) {
+async function register(n, inviter) {
     const u = await device(n);
-    const r = await req('POST', '/account/register', null, 200, {body: JSON.stringify({username: `smoke${randomBytes(8).toString('hex')}`, ...u.upload})});
+    const invite = inviter && await req('POST', '/account/invites', inviter);
+    const fields = await registrationFields(invite);
+    const r = await req('POST', '/account/register', null, 200, {body: JSON.stringify({
+        username: `smoke${randomBytes(8).toString('hex')}`, ...fields, ...u.upload,
+    })});
     u.id = r.headers.get('content-type')?.includes('application/json') ? await r.json() : (await r.text()).trim();
     assert(uuid.test(u.id)); return u;
 }
 async function smoke() {
     phase = 'accounts';
-    const a = await register(1), b = await register(2); assert.notEqual(a.id, b.id);
+    const a = await register(1), b = await register(2, a); assert.notEqual(a.id, b.id);
     const get = async (p, u) => (await req('GET', p, u)).json();
     const list = async p => { const rows = await get(p, b); assert(Array.isArray(rows)); return rows; };
     const count = async (n, user = b) => { const c = await get('/keys/count', user); assert(c.oneTimePreKeys === n && c.oneTimeKemPreKeys === n); };

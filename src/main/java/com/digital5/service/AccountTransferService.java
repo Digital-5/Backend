@@ -57,6 +57,7 @@ public class AccountTransferService {
     private final ProtocolKeyService protocolKeys;
     private final XEdDsaVerifier verifier;
     private final PhotoQueueService photos;
+    private final AccountAccessPolicy access;
     private final DeliveryGrantService grants;
 
     /** The exact bytes the old phone signs to approve a transfer. */
@@ -150,7 +151,9 @@ public class AccountTransferService {
     }
 
     private AccountEntity lock(String userId) throws DigitalException {
-        return accounts.lockByUuid(userId).orElseThrow(AccountTransferService::noTransfer);
+        var account = accounts.lockByUuid(userId).orElseThrow(AccountTransferService::noTransfer);
+        access.requireUse(account);
+        return account;
     }
 
     private static DigitalException noTransfer() {

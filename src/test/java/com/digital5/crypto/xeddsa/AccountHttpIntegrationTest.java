@@ -5,16 +5,22 @@ import com.digital5.entity.OneTimesEntity;
 import com.digital5.repository.AccountRepository;
 import com.digital5.repository.KeysRepository;
 import com.digital5.repository.OneTimeKeyRepository;
+import com.digital5.service.TestInvites;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyGenerationParameters;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyPairGenerator;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMParameters;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMPublicKeyParameters;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Import;
 import org.springframework.data.domain.Example;
+import org.springframework.jdbc.core.JdbcTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -29,6 +35,7 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
@@ -38,6 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
+@Import(TestInvites.class)
 class AccountHttpIntegrationTest {
 
     private static final HexFormat HEX = HexFormat.of();
@@ -48,6 +56,8 @@ class AccountHttpIntegrationTest {
     @Autowired private AccountRepository accounts;
     @Autowired private KeysRepository keys;
     @Autowired private OneTimeKeyRepository oneTimes;
+    @Autowired private TestInvites invites;
+    @Autowired private JdbcTemplate jdbc;
 
     private String accountId;
 
@@ -58,6 +68,7 @@ class AccountHttpIntegrationTest {
             oneTimes.findAll(oneTimesForAccount()).forEach(oneTimes::delete);
             keys.deleteById(accountId);
             accounts.deleteById(accountId);
+            jdbc.update("DELETE FROM registration_receipt WHERE account_id = ?", accountId);
         }
     }
 
@@ -67,25 +78,67 @@ class AccountHttpIntegrationTest {
         assertEquals(json.readTree("{\"status\":\"UP\"}"), json.readTree(body));
     }
 
-    @Test
-    void registersAuthenticatesAndStoresFullSizeKemKeys() throws IOException, InterruptedException {
-        byte[][] identity = XEdDsaTestHelper.generateCompatibleKeySet();
+    private static Map<String, String> registration(byte[][] identity) {
         byte[] seed = identity[0];
         byte[] preKey = XEdDsaTestHelper.generateCompatibleKeySet()[2];
         byte[] kemKey = generateKemKey();
-        var registration = Map.of(
+        return new HashMap<>(Map.of(
                 "username", "test" + UUID.randomUUID().toString().substring(0, 8),
+                "registrationId", UUID.randomUUID().toString(),
                 "identityKey", HEX.formatHex(identity[2]),
                 "preKey", HEX.formatHex(preKey),
                 "preKeySignature", sign(seed, preKey),
                 "kemKey", HEX.formatHex(kemKey),
-                "keyKemSignature", sign(seed, kemKey));
+                "keyKemSignature", sign(seed, kemKey)));
+    }
 
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void rejectsBadAttemptsWithoutSpendingOrLoggingTheCodeAndRecoversLostResponses(CapturedOutput output)
+            throws Exception {
+        var registration = registration(XEdDsaTestHelper.generateCompatibleKeySet());
+        expectRegistrationError(registration, 400, "INVITE_INVALID");
+        registration.put("inviteCode", invites.next());
+        var badId = new HashMap<>(registration);
+        badId.remove("registrationId");
+        expectRegistrationError(badId, 400, "REGISTRATION_ID_INVALID");
+        badId.put("registrationId", new UUID(0, 0).toString());
+        expectRegistrationError(badId, 400, "REGISTRATION_ID_INVALID");
+
+        var invalid = new HashMap<>(registration);
+        invalid.put("preKeySignature", registration.get("keyKemSignature"));
+        send(post(endpoint("account/register"), invalid), 400);
+
+        var request = post(endpoint("account/register"), registration);
+        accountId = expectId(request);
+        assertEquals(accountId, expectId(request), "Lost-response retry must reuse the original account");
+        expectRegistrationError(invalid, 409, "REGISTRATION_CONFLICT");
+        var changed = new HashMap<>(registration);
+        changed.put("username", "otheraccount");
+        expectRegistrationError(changed, 409, "REGISTRATION_CONFLICT");
+        changed.put("registrationId", UUID.randomUUID().toString());
+        expectRegistrationError(changed, 400, "INVITE_INVALID");
+        assertFalse(output.getAll().contains(registration.get("inviteCode")));
+    }
+
+    private void expectRegistrationError(Map<String, String> body, int status, String code)
+            throws IOException, InterruptedException {
+        String error = send(post(endpoint("account/register"), body), status);
+        assertEquals(code, json.readTree(error).path("code").asString());
+        if (body.containsKey("inviteCode")) assertFalse(error.contains(body.get("inviteCode")));
+    }
+
+    @Test
+    void registersAuthenticatesAndStoresFullSizeKemKeys() throws Exception {
+        byte[][] identity = XEdDsaTestHelper.generateCompatibleKeySet();
+        byte[] seed = identity[0];
+        var registration = registration(identity);
+        registration.put("inviteCode", invites.next());
         accountId = expectId(post(endpoint("account/register"), registration));
         var account = accounts.findById(accountId).orElseThrow();
         var registered = keys.findById(accountId).orElseThrow();
         assertStored(registration, "username", account.getUsername());
-        assertEquals(AccountStatus.UNVERIFIED.toShort(), account.getStatus());
+        assertEquals(AccountStatus.VERIFIED.toShort(), account.getStatus());
         assertStored(registration, "identityKey", registered.getIdentityKey());
         assertStored(registration, "preKey", registered.getPreKey());
         assertStored(registration, "preKeySignature", registered.getPreKeySignature());

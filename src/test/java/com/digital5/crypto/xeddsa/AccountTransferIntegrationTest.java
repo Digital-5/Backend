@@ -9,6 +9,7 @@ import com.digital5.repository.KeysRepository;
 import com.digital5.repository.ProtocolDeviceRepository;
 import com.digital5.repository.ProtocolOneTimeKeyRepository;
 import com.digital5.service.AccountTransferService;
+import com.digital5.service.TestInvites;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyGenerationParameters;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyPairGenerator;
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMParameters;
@@ -20,6 +21,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Import;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -35,8 +37,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -47,6 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "server.address=127.0.0.1", "D5_FIREBASE_PROJECT_ID=", "text.queue.recipient-count=2", "text.queue.recipient-bytes=1024"
 })
+@Import(TestInvites.class)
 class AccountTransferIntegrationTest {
 
     private static final Base64.Encoder B64 = Base64.getEncoder();
@@ -66,6 +71,7 @@ class AccountTransferIntegrationTest {
 
     @Autowired private JdbcTemplate jdbc;
     @Autowired private PhotoQueueService photos;
+    @Autowired private TestInvites invites;
     @MockitoBean private PushNotifications push;
 
     private Phone alice;
@@ -79,20 +85,22 @@ class AccountTransferIntegrationTest {
 
     @BeforeEach
     void register() throws Exception {
-        alice = registerPhone();
-        bob = registerPhone();
+        alice = registerPhone(invites.next());
+        bob = registerPhone(memberCode(alice));
     }
 
     @AfterEach
     void cleanUp() {
         client.close();
         transactions.executeWithoutResult(status -> created.forEach(this::delete));
+        invites.clearLoopbackRedemptions();
     }
 
     private void delete(String id) {
         // The lifecycle tests drain or expire every photo before cleanup.
         jdbc.update("DELETE FROM photo_transfer WHERE ciphertext IS NULL AND (sender_id = ? OR recipient_id = ?)", id, id);
         jdbc.update("DELETE FROM protocol_envelope WHERE sender_user_id = ? OR recipient_user_id = ?", id, id);
+        jdbc.update("DELETE FROM registration_receipt WHERE account_id = ?", id);
         transfers.deleteById(id);
         oneTimes.deleteAllForUser(id);
         devices.deleteById(id);
@@ -129,7 +137,7 @@ class AccountTransferIntegrationTest {
 
     @Test
     void concurrentSendersCompeteForOneSlotWithoutEvictingEarlierMail() throws Exception {
-        var other = registerPhone();
+        var other = registerPhone(memberCode(alice));
         var small = envelope(alice, 320); // Three would fit the byte limit.
         var first = read(send(post("messages", bob, small), 201));
         var a = client.sendAsync(post("messages", bob, small), HttpResponse.BodyHandlers.ofString());
@@ -250,6 +258,130 @@ class AccountTransferIntegrationTest {
         assertEquals(newIdentityKey, bundle.get("identityKey").asString());
         send(post("messages", bob, message(alice.userId(), newIdentityKey)), 201);
         send(post("messages", newPhone, message(bob.userId(), bob.identityKey())), 201);
+    }
+
+    @Test
+    void suspensionBlocksOldTokensPeersAndEvenApprovedPublicTransferCompletion() throws Exception {
+        var inbox = get("messages", alice);
+        send(inbox, 200);
+        enablePhotos(alice, 204);
+        var replacement = new Phone(alice.userId(), XEdDsaTestHelper.generateCompatibleKeySet());
+        var challenge = read(send(post("account/transfer/challenge", alice, Map.of()), 200));
+        send(post("account/transfer/approve", alice,
+                approval(alice, challenge, replacement.identityKey(), alice.seed())), 204);
+        var complete = postAnonymous("account/transfer/complete", keyUpload(replacement.identity()));
+        String name = accounts.findById(alice.userId()).orElseThrow().getUsername();
+
+        jdbc.update("UPDATE account SET suspended = TRUE WHERE uuid = ?", alice.userId());
+        assertCode("ACCOUNT_INACTIVE", send(inbox, 403));
+        assertCode("ACCOUNT_INACTIVE", send(complete, 403));
+        assertCode("ACCOUNT_INACTIVE", send(post("account/invites", alice, Map.of()), 403));
+        send(get("keys/count", alice), 403);
+        send(get("account/lookup?username=" + name, bob), 404);
+        send(get("keys/" + alice.userId() + "/1/bundle", bob), 404);
+        send(post("messages", bob, message(alice.userId(), alice.identityKey())), 404);
+        send(upload(bob, alice, UUID.randomUUID()), 404);
+        send(get("messages", bob), 200);
+        assertEquals("3", send(endpoint("account/status", alice).header("Accept", "text/plain").GET().build(), 200));
+        var access = read(send(get("account/access", alice), 200));
+        assertEquals(3, access.get("status").asInt());
+        assertFalse(access.get("canUseApp").asBoolean());
+        assertFalse(access.get("canInvite").asBoolean());
+        assertFalse(access.get("canClaimInvite").asBoolean());
+
+        jdbc.update("UPDATE account SET suspended = FALSE WHERE uuid = ?", alice.userId());
+        assertEquals(alice.userId(), read(send(complete, 200)).get("userId").asString());
+        assertTrue(read(send(get("account/access", replacement), 200)).get("canInvite").asBoolean());
+        send(inbox, 400);
+    }
+
+    @Test
+    void graceAppliesOnlyToTheSnapshotAndAnExpiredMemberCanClaimWithTheSameIdentity() throws Exception {
+        var inbox = get("messages", bob);
+        var code = memberCode(alice);
+        var claim = post("account/claim-invite", bob, Map.of("inviteCode", code));
+        long previous = jdbc.queryForObject("SELECT grace_until FROM admission_state WHERE id = 1", Long.class);
+        try {
+            jdbc.update("UPDATE admission_state SET grace_until = ? WHERE id = 1", System.currentTimeMillis() + 60_000);
+            jdbc.update("UPDATE account SET status = 0 WHERE uuid = ?", bob.userId());
+            send(inbox, 403);
+            send(claim, 403);
+            jdbc.update("UPDATE account SET legacy_pending = TRUE WHERE uuid = ?", bob.userId());
+            var grace = read(send(get("account/access", bob), 200));
+            assertEquals("GRACE", grace.get("mode").asString());
+            assertTrue(grace.get("canUseApp").asBoolean());
+            assertTrue(grace.get("canClaimInvite").asBoolean());
+            assertFalse(grace.get("canInvite").asBoolean());
+            send(inbox, 200);
+            send(post("account/invites", bob, Map.of()), 403);
+
+            jdbc.update("UPDATE admission_state SET grace_until = 0 WHERE id = 1");
+            send(inbox, 403);
+            var pending = read(send(get("account/access", bob), 200));
+            assertEquals("ENFORCED", pending.get("mode").asString());
+            assertEquals(0, pending.get("status").asInt());
+            assertTrue(pending.get("canClaimInvite").asBoolean());
+            assertFalse(pending.get("canUseApp").asBoolean());
+            send(claim, 204);
+            send(inbox, 200);
+            var verified = read(send(get("account/access", bob), 200));
+            assertEquals(1, verified.get("status").asInt());
+            assertTrue(verified.get("canInvite").asBoolean());
+            assertFalse(verified.get("canClaimInvite").asBoolean());
+            send(claim, 403);
+
+            jdbc.update("UPDATE account SET status = 2, suspended = TRUE WHERE uuid = ?", bob.userId());
+            assertEquals(2, read(send(get("account/access", bob), 200)).get("status").asInt());
+            send(inbox, 403);
+            send(claim, 403);
+        } finally {
+            jdbc.update("UPDATE admission_state SET grace_until = ? WHERE id = 1", previous);
+        }
+    }
+
+    @Test
+    void concurrentRegistrationRetriesReturnOneAccountWithoutSpendingAnotherInvite() throws Exception {
+        var body = registration(memberCode(alice));
+        var request = postAnonymous("account/register", body);
+        var first = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        var second = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        var response = first.join();
+        assertEquals(200, response.statusCode());
+        created.add(response.body().replace("\"", ""));
+        assertEquals(200, second.join().statusCode());
+        assertEquals(response.body(), second.join().body());
+
+        String unused = memberCode(bob);
+        body.put("inviteCode", unused);
+        assertEquals(response.body(), send(postAnonymous("account/register", body), 200));
+        var another = registration(unused);
+        another.put("username", body.get("username"));
+        send(postAnonymous("account/register", another), 409);
+        registerPhone(unused);
+    }
+
+    @Test
+    void racingClaimRegistrationAndCancellationCannotSpendOneInvitationTwice() throws Exception {
+        jdbc.update("UPDATE account SET status = 0, legacy_pending = TRUE WHERE uuid = ?", bob.userId());
+        var invitation = read(send(post("account/invites", alice, Map.of()), 200));
+        var code = codeFrom(invitation);
+        var register = postAnonymous("account/register", registration(code));
+        var claim = post("account/claim-invite", bob, Map.of("inviteCode", code));
+        var revoke = post("account/invites/revoke", alice,
+                Map.of("revocationSecret", invitation.get("revocationSecret").asString()));
+        var registration = client.sendAsync(register, HttpResponse.BodyHandlers.ofString());
+        var claiming = client.sendAsync(claim, HttpResponse.BodyHandlers.discarding());
+        var cancellation = client.sendAsync(revoke, HttpResponse.BodyHandlers.discarding());
+        int registered = registration.join().statusCode();
+        int claimed = claiming.join().statusCode();
+        if (registered == 200) created.add(registration.join().body().replace("\"", ""));
+        assertEquals(204, cancellation.join().statusCode());
+        assertTrue(registered == 200 || registered == 400);
+        assertTrue(claimed == 204 || claimed == 400);
+        assertFalse(registered == 200 && claimed == 204);
+        assertEquals(claimed == 204, accounts.findById(bob.userId()).orElseThrow().getStatus() == 1);
+        send(revoke, 204);
+        assertCode("INVITE_INVALID", send(postAnonymous("account/register", registration(code)), 400));
     }
 
     @Test
@@ -511,13 +643,40 @@ class AccountTransferIntegrationTest {
 
     // --- helpers ---
 
-    private Phone registerPhone() throws Exception {
+    private String memberCode(Phone inviter) throws Exception {
+        return codeFrom(read(send(post("account/invites", inviter, Map.of()), 200)));
+    }
+
+    private static String codeFrom(JsonNode invite) {
+        assertEquals(Set.of("inviteCode", "expiresAt", "revocationSecret"), invite.propertyNames());
+        assertTrue(invite.get("inviteCode").isString());
+        assertTrue(invite.get("revocationSecret").isString());
+        assertTrue(invite.get("expiresAt").isIntegralNumber());
+        assertTrue(invite.get("expiresAt").asLong() > System.currentTimeMillis());
+        String code = invite.get("inviteCode").asString();
+        assertTrue(code.matches("[A-Za-z0-9_-]{43}"));
+        assertFalse(code.equals(invite.get("revocationSecret").asString()));
+        return code;
+    }
+
+    private Phone registerPhone(String code) throws Exception {
         byte[][] identity = XEdDsaTestHelper.generateCompatibleKeySet();
-        var body = new java.util.HashMap<String, Object>(keyUpload(identity));
-        body.put("username", "t" + UUID.randomUUID().toString().substring(0, 8));
+        var body = registration(code, identity);
         String id = send(postAnonymous("account/register", body), 200).replace("\"", "");
         created.add(id);
         return new Phone(id, identity);
+    }
+
+    private static Map<String, Object> registration(String code) {
+        return registration(code, XEdDsaTestHelper.generateCompatibleKeySet());
+    }
+
+    private static Map<String, Object> registration(String code, byte[][] identity) {
+        var body = new HashMap<>(keyUpload(identity));
+        body.put("username", "t" + UUID.randomUUID().toString().substring(0, 8));
+        body.put("registrationId", UUID.randomUUID().toString());
+        body.put("inviteCode", code);
+        return body;
     }
 
     private static Map<String, Object> keyUpload(byte[][] identity) {

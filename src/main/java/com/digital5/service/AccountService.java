@@ -33,6 +33,10 @@ public class AccountService {
     private JWTService jwtService;
     private ProtocolKeyService protocolKeyService;
     private ProtocolDeviceRepository devices;
+    private BootstrapService bootstrap;
+    private MemberInvitations invitations;
+    private RegistrationReceipts receipts;
+    private AccountAccessPolicy access;
 
     private static String normalizeUsername(String username) throws DigitalException {
         String normalized = username.trim().toLowerCase(Locale.ROOT);
@@ -44,7 +48,9 @@ public class AccountService {
 
     @Transactional(readOnly = true)
     public AccountName lookupUsername(String requesterId, String username) throws DigitalException {
-        var matches = accountRepository.findAllByUsernameIgnoreCase(normalizeUsername(username));
+        access.requireUse(accountRepository.findById(requesterId).orElseThrow(AccountAccessPolicy::denied));
+        var matches = accountRepository.findAllByUsernameIgnoreCase(normalizeUsername(username))
+                .stream().filter(access::canUseApp).toList();
         if (matches.size() > 1) {
             throw new DigitalException(HttpStatus.CONFLICT, "This username matches multiple legacy accounts.");
         }
@@ -60,42 +66,41 @@ public class AccountService {
 
     @Transactional(rollbackFor = DigitalException.class)
     public String registerNewUser(@NonNull RegisterModel registerModel) throws DigitalException {
+        String codeDigest = InviteSecrets.codeDigest(registerModel.getInviteCode());
         String username = normalizeUsername(registerModel.getUsername());
+        String uuid = UUID.randomUUID().toString();
+        var previous = receipts.reserve(registerModel, username, uuid);
+        if (previous.isPresent()) return previous.get();
+
+        if (!bootstrap.redeem(codeDigest)) invitations.redeem(codeDigest);
         if (!accountRepository.findAllByUsernameIgnoreCase(username).isEmpty()) {
             throw new DigitalException(HttpStatus.CONFLICT, "Username already registered.");
         }
 
-        UUID uuid = UUID.randomUUID();
-        try{
-            AccountEntity user = new AccountEntity(
-                uuid.toString(),
-                username,
-                    AccountStatus.UNVERIFIED.toShort(),
-                System.currentTimeMillis()
-            );
-
+        try {
             if (registerModel.getSignedPreKey() != null || registerModel.getKemPreKey() != null
                     || registerModel.getOneTimePreKeys() != null || registerModel.getOneTimeKemPreKeys() != null) {
-                protocolKeyService.register(uuid.toString(), new KeyUpload(registerModel.getIdentityKey(),
+                protocolKeyService.register(uuid, new KeyUpload(registerModel.getIdentityKey(),
                         registerModel.getSignedPreKey(), registerModel.getKemPreKey(),
                         registerModel.getOneTimePreKeys(), registerModel.getOneTimeKemPreKeys()));
             } else {
-                publicKeyService.registerPublicKeys(registerModel, uuid.toString());
+                publicKeyService.registerPublicKeys(registerModel, uuid);
             }
-            accountRepository.save(user);
-            accountRepository.flush();
-            return uuid.toString();
-        }
-        catch (DigitalException e) {
-            throw e;
-        }
-        catch (DataIntegrityViolationException e) {
+            accountRepository.saveAndFlush(new AccountEntity(uuid, username, AccountStatus.VERIFIED.toShort(),
+                    System.currentTimeMillis()));
+            return uuid;
+        } catch (DataIntegrityViolationException e) {
             throw new DigitalException(HttpStatus.CONFLICT, "Username or identity key already registered.");
         }
-        catch (Exception e) { //catches db exceptions
-            Logger.logError(e);
-            throw new DigitalException(HttpStatus.INTERNAL_SERVER_ERROR, "Could not register new account.");
-        }
+    }
+
+    @Transactional(rollbackFor = DigitalException.class)
+    public void claimInvite(String userId, String code) throws DigitalException {
+        var account = accountRepository.lockByUuid(userId).orElseThrow(AccountAccessPolicy::denied);
+        if (!access.describe(account).canClaimInvite()) throw AccountAccessPolicy.denied();
+        invitations.redeem(InviteSecrets.codeDigest(code));
+        account.setStatus(AccountStatus.VERIFIED.toShort());
+        account.setLegacyPending(false);
     }
 
     public AccountEntity authenticateUser(@NonNull String jwt) throws DigitalException {
@@ -112,6 +117,7 @@ public class AccountService {
 
     @Transactional
     public String addNewOneTimeKeys(AccountEntity account, OneTimeKeyModel oneTimeKeyModel) throws DigitalException {
+        access.requireUse(accountRepository.lockByUuid(account.getUuid()).orElseThrow(AccountAccessPolicy::denied));
         publicKeyService.validateOneTimeKeys(account.getUuid(), oneTimeKeyModel);
 
         String uuid = UUID.randomUUID().toString();

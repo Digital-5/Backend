@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {registrationFields} from './test-invites.mjs';
 
 // Relay fixture from SignalProtocolReactLib e241545/scripts/test-backend.mjs.
 // Select the real client library, but keep server-specific fixture policy here.
@@ -25,6 +26,7 @@ const tokenFor = user => createAuthToken(user.identity, user.id, undefined, 600)
 async function request(path, {method = 'GET', body, user, status = 200} = {}) {
     const response = await fetch(url + path, {
         method,
+        redirect: 'error',
         headers: {
             ...(user ? {Authorization: `Bearer ${tokenFor(user)}`} : {}),
             ...(body ? {'Content-Type': 'application/json'} : {}),
@@ -36,7 +38,7 @@ async function request(path, {method = 'GET', body, user, status = 200} = {}) {
     return response;
 }
 
-async function register(prekeyCount) {
+async function register(prekeyCount, inviter) {
     const username = `interop${randomBytes(8).toString('hex')}`;
     const identity = generateIdentity();
     const signedPreKey = generateSignedPreKey(identity, 1);
@@ -44,7 +46,9 @@ async function register(prekeyCount) {
     const ecKeys = generateOneTimePreKeys(0xffff_ff00, prekeyCount);
     const kemKeys = await generateOneTimeKemPreKeys(identity, 2, prekeyCount);
     const publicUpload = toPublicUpload(identity, signedPreKey, lastResort, ecKeys, kemKeys);
-    const response = await request('/account/register', {method: 'POST', body: {username, ...publicUpload}});
+    const invite = inviter && await request('/account/invites', {method: 'POST', user: inviter});
+    const fields = await registrationFields(invite);
+    const response = await request('/account/register', {method: 'POST', body: {username, ...fields, ...publicUpload}});
     const id = response.headers.get('Content-Type')?.includes('application/json')
         ? await response.json()
         : (await response.text()).trim();
@@ -79,7 +83,8 @@ const bundle = async (from, to) => {
     return response.json();
 };
 
-const [alice, bob, charlie] = await Promise.all([register(0), register(2), register(0)]);
+const alice = await register(0);
+const [bob, charlie] = await Promise.all([register(2, alice), register(0, alice)]);
 assert.deepEqual(await count(bob), {oneTimePreKeys: 2, oneTimeKemPreKeys: 2});
 assert.deepEqual(await count(alice), {oneTimePreKeys: 0, oneTimeKemPreKeys: 0});
 const anonymous = await fetch(url + bundlePath(bob), {signal: AbortSignal.timeout(10_000)});
@@ -194,8 +199,8 @@ for (let i = 0; i < 61 && !rateLimited; i++) {
 }
 assert(rateLimited, 'Expected the requester limit across different targets');
 
-const target = await register(0);
-const requesters = await Promise.all(Array.from({length: 5}, () => register(0)));
+const target = await register(0, alice);
+const requesters = await Promise.all(Array.from({length: 5}, () => register(0, alice)));
 const headers = requesters.map(user => ({Authorization: `Bearer ${tokenFor(user)}`}));
 rateLimited = false;
 for (let i = 0; i < 121 && !rateLimited; i++) {

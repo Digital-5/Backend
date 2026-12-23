@@ -11,6 +11,8 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
 
+import static com.digital5.data.AccountStatus.VERIFIED;
+
 public abstract class MessagingFixture {
     public static final String FIXTURE_IDENTITY = "BQ" + "A".repeat(42); // Base64(0x05 || 32 zero bytes).
     @Autowired protected JdbcTemplate jdbc;
@@ -18,11 +20,11 @@ public abstract class MessagingFixture {
 
     protected static AccountEntity actor(String user) {
         // Fresh test accounts are at generation zero (the JWT filter supplies this snapshot in production).
-        return new AccountEntity(user, user, (short) 0, 1L);
+        return new AccountEntity(user, user, VERIFIED.toShort(), 1L);
     }
 
     protected void addAccount(String user, boolean device) {
-        jdbc.update("INSERT INTO account (uuid, username, status, created_at) VALUES (?, ?, 0, 1)", user, user);
+        jdbc.update("INSERT INTO account (uuid, username, status, created_at) VALUES (?, ?, ?, 1)", user, user, VERIFIED.toShort());
         if (device) jdbc.update("""
                 INSERT INTO protocol_device (user_id, identity_key, signed_key_id, signed_key,
                     signed_key_signature, kem_key_id, kem_key, kem_key_signature)

@@ -3,7 +3,6 @@ package com.digital5.service;
 import com.digital5.exception.DigitalException;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 /** Used only inside the service transaction, under the singleton DB row lock. */
@@ -11,16 +10,10 @@ final class PhotoQueueStorage {
     private static final long HARD_LIMIT = 100L << 30;
     private static final long USER_HARD_LIMIT = 10L << 30;
     private final JdbcTemplate jdbc;
-    private final boolean postgres;
     private final long globalBytes, userBytes, recipientCount, recipientBytes, pairCount, pairBytes;
 
     PhotoQueueStorage(JdbcTemplate jdbc, Environment config) {
         this.jdbc = jdbc;
-        // PostgreSQL CURRENT_TIMESTAMP is fixed at transaction start (before a lock wait).
-        // Use its wall clock instead, so all app instances observe the same deadline.
-        String database = jdbc.execute((ConnectionCallback<String>)
-                connection -> connection.getMetaData().getDatabaseProductName());
-        postgres = "PostgreSQL".equals(database);
         globalBytes = limit(config, "global-bytes", HARD_LIMIT);
         if (globalBytes > HARD_LIMIT) throw new IllegalArgumentException("Photo quota exceeds the server hard limit");
         userBytes = limit(config, "user-bytes", USER_HARD_LIMIT);
@@ -35,12 +28,6 @@ final class PhotoQueueStorage {
         long value = config.getProperty("photo.queue." + key, Long.class, fallback);
         if (value < 0) throw new IllegalArgumentException("Negative photo queue limit: " + key);
         return value;
-    }
-
-    long now() {
-        // Embedded H2 shares the JVM clock and has no clock_timestamp() equivalent.
-        return postgres ? jdbc.queryForObject("SELECT clock_timestamp()", (rs, n) -> rs.getTimestamp(1).getTime())
-                : System.currentTimeMillis();
     }
 
     long lockUsage() {

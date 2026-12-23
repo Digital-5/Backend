@@ -6,6 +6,7 @@ import {mkdtemp, open, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {registrationFields} from './test-invites.mjs';
 
 const port = Number(process.argv[2]);
 assert(Number.isInteger(port) && port > 0 && port <= 65535, 'Expected a test server port, not a URL');
@@ -27,13 +28,15 @@ async function request(method, path, user, {json, body, headers, status = 200} =
     return response;
 }
 
-async function register() {
+async function register(inviter) {
     const identity = lib.generateIdentity();
     const signedPreKey = lib.generateSignedPreKey(identity, 1);
     const kemPreKey = await lib.generateLastResortKemPreKey(identity, 1);
     const username = `photo${randomBytes(8).toString('hex')}`;
+    const invite = inviter && await request('POST', '/account/invites', inviter);
+    const fields = await registrationFields(invite);
     const response = await request('POST', '/account/register', null, {json: {
-        username, ...lib.toPublicUpload(identity, signedPreKey, kemPreKey, [], []),
+        username, ...fields, ...lib.toPublicUpload(identity, signedPreKey, kemPreKey, [], []),
     }});
     const id = response.headers.get('content-type')?.includes('application/json')
         ? await response.json() : (await response.text()).trim();
@@ -105,7 +108,8 @@ const inbox = async user => (await request('GET', '/messages', user)).json();
 const ackEnvelope = (user, id) => request('DELETE', `/messages/${id}`, user, {status: 204});
 
 async function lifecycle(dir) {
-    const [alice, bob, other] = await Promise.all([register(), register(), register()]);
+    const alice = await register();
+    const [bob, other] = await Promise.all([register(alice), register(alice)]);
     for (const user of [alice, bob, other]) {
         // Android's expo/fetch sends a body-less PUT as one zero byte. Exercise it for the recipient.
         await request('PUT', '/photos/capability', user, {body: user === bob ? Uint8Array.of(0) : undefined, status: 204});

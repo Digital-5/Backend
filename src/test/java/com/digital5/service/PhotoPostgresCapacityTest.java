@@ -5,21 +5,12 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
-import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
-import org.springframework.context.annotation.Bean;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.support.JdbcTransactionManager;
-import org.springframework.test.context.support.TestPropertySourceUtils;
-import org.springframework.transaction.annotation.EnableTransactionManagement;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import javax.sql.DataSource;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.time.Duration;
@@ -47,7 +38,7 @@ class PhotoPostgresCapacityTest {
     @Test
     void restartKeepsCommittedBytesAndTheFirstAcceptanceDeadline() throws Exception {
         var photo = transfer(new byte[]{42, 0, -1, 99});
-        try (var db = new Cluster(tmp)) {
+        try (var db = new PostgresCluster(tmp)) {
             db.start();
             Flyway.configure().dataSource(db.dataSource()).load().migrate();
             PhotoQueueService.Status accepted;
@@ -75,7 +66,7 @@ class PhotoPostgresCapacityTest {
         var old = transfer(new byte[]{0, -1, 7, 11});
         var a = transfer(new byte[]{4, 3, 2, 1});
         var b = transfer(new byte[]{9, 8, 7, 6});
-        try (var db = new Cluster(tmp)) {
+        try (var db = new PostgresCluster(tmp)) {
             db.start();
             Flyway.configure().dataSource(db.dataSource()).load().migrate();
             try (var ctx = serviceContext(db)) {
@@ -104,7 +95,7 @@ class PhotoPostgresCapacityTest {
         var incoming = new Transfer(from, hub, UUID.randomUUID(), new byte[]{1, 2, 3, 4});
         var outgoing = new Transfer(hub, to, UUID.randomUUID(), new byte[]{5, 6, 7, 8});
         var unrelated = transfer(new byte[7]);
-        try (var db = new Cluster(tmp)) {
+        try (var db = new PostgresCluster(tmp)) {
             db.start();
             Flyway.configure().dataSource(db.dataSource()).load().migrate();
             try (var ctx = accountQuotaContext(db)) {
@@ -131,7 +122,7 @@ class PhotoPostgresCapacityTest {
         var self = new Transfer(hub, hub, UUID.randomUUID(), new byte[]{0, -1, 9});
         var incoming = new Transfer(peer, hub, UUID.randomUUID(), new byte[]{1, 2, 3, 4});
         var replacement = new Transfer(hub, other, UUID.randomUUID(), new byte[]{5, 6, 7});
-        try (var db = new Cluster(tmp)) {
+        try (var db = new PostgresCluster(tmp)) {
             db.start();
             Flyway.configure().dataSource(db.dataSource()).load().migrate();
             PhotoQueueService.Status original, prior;
@@ -165,7 +156,7 @@ class PhotoPostgresCapacityTest {
         String moving = user(), peer = user();
         var incoming = new Transfer(peer, moving, UUID.randomUUID(), new byte[]{1});
         var outgoing = new Transfer(moving, peer, UUID.randomUUID(), new byte[]{2});
-        try (var db = new Cluster(tmp)) {
+        try (var db = new PostgresCluster(tmp)) {
             db.start();
             Flyway.configure().dataSource(db.dataSource()).load().migrate();
             try (var ctx = serviceContext(db); var workers = Executors.newFixedThreadPool(2)) {
@@ -206,7 +197,7 @@ class PhotoPostgresCapacityTest {
     @Test
     void uploaderWaitingForRecipientLockComparesThePinAfterTheMoveCommits() throws Exception {
         var photo = transfer(new byte[]{42});
-        try (var db = new Cluster(tmp)) {
+        try (var db = new PostgresCluster(tmp)) {
             db.start();
             Flyway.configure().dataSource(db.dataSource()).load().migrate();
             try (var ctx = serviceContext(db); var worker = Executors.newSingleThreadExecutor()) {
@@ -241,7 +232,7 @@ class PhotoPostgresCapacityTest {
     @Test
     void newUploadWaitsForPendingRevocationAndCannotCommitAfterIt() throws Exception {
         var photo = transfer(new byte[]{42});
-        try (var db = new Cluster(tmp)) {
+        try (var db = new PostgresCluster(tmp)) {
             db.start();
             Flyway.configure().dataSource(db.dataSource()).load().migrate();
             try (var ctx = serviceContext(db); var pool = Executors.newSingleThreadExecutor()) {
@@ -281,7 +272,7 @@ class PhotoPostgresCapacityTest {
     @Test
     void requestBudgetIsSerializedAcrossRecipientsAndSurvivesRestart() throws Exception {
         String from = user(), first = user(), second = user();
-        try (var db = new Cluster(tmp)) {
+        try (var db = new PostgresCluster(tmp)) {
             db.start();
             Flyway.configure().dataSource(db.dataSource()).load().migrate();
             try (var ctx = serviceContext(db); var pool = Executors.newFixedThreadPool(2)) {
@@ -334,7 +325,7 @@ class PhotoPostgresCapacityTest {
                 () -> over.upload(queue)).getStatusCode());
     }
 
-    private static Transfer race(Cluster db, PhotoQueueService queue, Transfer a, Transfer b, HttpStatus refusal)
+    private static Transfer race(PostgresCluster db, PhotoQueueService queue, Transfer a, Transfer b, HttpStatus refusal)
             throws Exception {
         try (var pool = Executors.newFixedThreadPool(2)) {
             Future<PhotoQueueService.Status> first, second;
@@ -410,82 +401,17 @@ class PhotoPostgresCapacityTest {
         }
     }
 
-    private static AnnotationConfigApplicationContext serviceContext(Cluster db) {
+    private static AnnotationConfigApplicationContext serviceContext(PostgresCluster db) {
         return serviceContext(db, "photo.queue.global-bytes=8");
     }
 
-    private static AnnotationConfigApplicationContext accountQuotaContext(Cluster db) {
+    private static AnnotationConfigApplicationContext accountQuotaContext(PostgresCluster db) {
         // Leave global, mailbox and pair limits out of the way; only the per-account budget can bind.
         return serviceContext(db, "photo.queue.global-bytes=1024", "photo.queue.user-bytes=7");
     }
 
-    private static AnnotationConfigApplicationContext serviceContext(Cluster db, String... properties) {
-        var ctx = new AnnotationConfigApplicationContext();
-        TestPropertySourceUtils.addInlinedPropertiesToEnvironment(ctx, properties);
-        ctx.registerBean(DataSource.class, db::dataSource);
-        ctx.register(JdbcConfig.class, TransferLock.class, PhotoQueueService.class, DeliveryGrantService.class);
-        ctx.refresh();
-        return ctx;
-    }
-
-    @TestConfiguration(proxyBeanMethods = false)
-    @EnableTransactionManagement
-    static class JdbcConfig {
-        @Bean JdbcTemplate jdbc(DataSource ds) { return new JdbcTemplate(ds); }
-        @Bean JdbcTransactionManager transactionManager(DataSource ds) { return new JdbcTransactionManager(ds); }
-    }
-
-    private static final class Cluster implements AutoCloseable {
-        private final Path root;
-        private final Path data;
-        private final Path bin = Path.of(System.getenv("D5_PHOTO_PG_BIN")).toAbsolutePath();
-        private final String role = "photo_" + UUID.randomUUID().toString().replace("-", "");
-        private final int port;
-        private boolean started;
-
-        Cluster(Path root) throws Exception {
-            this.root = root;
-            data = root.resolve("pgdata"); // initdb must create it, never adopt an existing data directory
-            assertFalse(Files.exists(data));
-            try (var socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-                port = socket.getLocalPort();
-            }
-            command("initdb", "-D", data.toString(), "--username=" + role, "--auth=trust", "--no-locale", "--encoding=UTF8");
-        }
-
-        void start() throws Exception {
-            command("pg_ctl", "-D", data.toString(), "-l", root.resolve("postgres.log").toString(), "-w", "-t", "15",
-                    "-o", "-h 127.0.0.1 -p " + port + " -c unix_socket_directories=", "start");
-            started = true;
-            // Verify the identity of the listening cluster before Flyway or any fixture can write.
-            var actual = new JdbcTemplate(dataSource()).queryForObject("SHOW data_directory", String.class);
-            assertEquals(data.toRealPath(), Path.of(actual).toRealPath());
-        }
-
-        DriverManagerDataSource dataSource() {
-            return new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:" + port + "/postgres?connectTimeout=5&socketTimeout=20", role, "");
-        }
-
-        private void command(String... args) throws Exception {
-            args[0] = bin.resolve(args[0]).toString();
-            // On Windows a child of pg_ctl can keep a redirected file open past @TempDir cleanup.
-            var pb = new ProcessBuilder(args).redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .redirectError(ProcessBuilder.Redirect.INHERIT);
-            pb.environment().keySet().removeIf(k -> k.startsWith("PG"));
-            var process = pb.start();
-            try {
-                assertTrue(process.waitFor(30, TimeUnit.SECONDS), "PostgreSQL command timed out: " + args[0]);
-                assertEquals(0, process.exitValue(), () -> "Failed " + args[0]);
-            } finally {
-                process.destroyForcibly();
-            }
-        }
-
-        @Override public void close() throws Exception {
-            if (started) {
-                command("pg_ctl", "-D", data.toString(), "-m", "fast", "-w", "stop");
-                started = false;
-            }
-        }
+    private static AnnotationConfigApplicationContext serviceContext(PostgresCluster db, String... properties) {
+        return db.context(new Class<?>[]{AccountAccessPolicy.class, TransferLock.class, PhotoQueueService.class,
+                DeliveryGrantService.class}, properties);
     }
 }

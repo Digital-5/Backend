@@ -47,6 +47,7 @@ public class ProtocolKeyService {
     private final XEdDsaVerifier verifier;
     private final Validator validator;
     private final TransferLock transferLock;
+    private final AccountAccessPolicy access;
     private final JdbcTemplate jdbc;
 
     public void register(String userId, KeyUpload upload) throws DigitalException {
@@ -143,11 +144,13 @@ public class ProtocolKeyService {
         }
         // Serialize operations for the target across instances; order both locks to avoid deadlocks.
         boolean requesterFirst = requesterId.compareTo(targetId) <= 0;
-        AccountEntity first = lockAccount(requesterFirst ? requesterId : targetId);
+        AccountEntity first = lockParticipant(requesterFirst ? requesterId : targetId);
         AccountEntity second = requesterId.equals(targetId) ? first
-                : lockAccount(requesterFirst ? targetId : requesterId);
+                : lockParticipant(requesterFirst ? targetId : requesterId);
         AccountEntity requester = requesterFirst ? first : second;
         AccountEntity target = requesterFirst ? second : first;
+        access.requireUse(requester);
+        if (!access.canUseApp(target)) throw notFound();
         transferLock.requireUnlocked(requesterId, targetId);
         DeliveryGrantService.requireForAdmission(jdbc, actor, targetId);
         ProtocolDevice device = findDevice(targetId);
@@ -273,8 +276,12 @@ public class ProtocolKeyService {
         return java.util.Arrays.copyOfRange(key, 1, key.length);
     }
 
-    private AccountEntity lockAccount(String userId) throws DigitalException {
+    private AccountEntity lockParticipant(String userId) throws DigitalException {
         return accounts.lockByUuid(userId).orElseThrow(ProtocolKeyService::notFound);
+    }
+
+    private void lockAccount(String userId) throws DigitalException {
+        access.requireUse(lockParticipant(userId));
     }
 
     private ProtocolDevice findDevice(String userId) throws DigitalException {

@@ -44,6 +44,7 @@ public class ProtocolMessageService {
     private final AccountRepository accounts;
     private final ApplicationEventPublisher events;
     private final TransferLock transferLock;
+    private final AccountAccessPolicy access;
     private final JdbcTemplate jdbc;
     private final TextReceipts receipts;
     private final PhotoQueueService photos;
@@ -91,7 +92,7 @@ public class ProtocolMessageService {
     @Transactional
     public List<Envelope> pending(AccountEntity recipient) throws DigitalException {
         String recipientId = recipient.getUuid();
-        DeliveryGrantService.lockCurrentInbox(jdbc, recipient);
+        DeliveryGrantService.lockCurrentInbox(jdbc, recipient, access);
         var pending = envelopes.findFirst50ByRecipientUserIdOrderById(recipientId);
         if (pending.isEmpty()) return List.of();
         var usernames = new HashMap<String, String>();
@@ -102,7 +103,7 @@ public class ProtocolMessageService {
 
     @Transactional
     public SenderIdentity senderIdentity(AccountEntity recipient, long id) throws DigitalException {
-        DeliveryGrantService.lockCurrentInbox(jdbc, recipient);
+        DeliveryGrantService.lockCurrentInbox(jdbc, recipient, access);
         // The inbox lock serializes with ACK and recipient replacement. Read the current committed
         // sender key and envelope binding in one statement, not the identity at admission time.
         var keys = jdbc.queryForList("""
@@ -116,7 +117,7 @@ public class ProtocolMessageService {
     @Transactional
     public void acknowledge(AccountEntity recipient, long id) throws DigitalException {
         String recipientId = recipient.getUuid();
-        DeliveryGrantService.lockCurrentInbox(jdbc, recipient);
+        DeliveryGrantService.lockCurrentInbox(jdbc, recipient, access);
         if (envelopes.acknowledge(id, recipientId) == 0) {
             throw new DigitalException(HttpStatus.NOT_FOUND, "Envelope not found.");
         }
@@ -188,14 +189,15 @@ public class ProtocolMessageService {
         }
     }
 
-    private void lockAccounts(String first, String second) throws DigitalException {
+    private void lockAccounts(String sender, String recipient) throws DigitalException {
         // Always lock in the same order to avoid deadlocks between two senders.
-        String low = first.compareTo(second) <= 0 ? first : second;
-        String high = low.equals(first) ? second : first;
-        accounts.lockByUuid(low).orElseThrow(ProtocolMessageService::deviceNotFound);
-        if (!high.equals(low)) {
-            accounts.lockByUuid(high).orElseThrow(ProtocolMessageService::deviceNotFound);
-        }
+        boolean senderFirst = sender.compareTo(recipient) <= 0;
+        var first = accounts.lockByUuid(senderFirst ? sender : recipient)
+                .orElseThrow(ProtocolMessageService::deviceNotFound);
+        var second = sender.equals(recipient) ? first : accounts.lockByUuid(senderFirst ? recipient : sender)
+                .orElseThrow(ProtocolMessageService::deviceNotFound);
+        access.requireUse(senderFirst ? first : second);
+        if (!access.canUseApp(senderFirst ? second : first)) throw deviceNotFound();
     }
 
     private static DigitalException deviceNotFound() {

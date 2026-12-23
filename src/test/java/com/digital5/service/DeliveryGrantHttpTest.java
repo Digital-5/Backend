@@ -232,6 +232,49 @@ class DeliveryGrantHttpTest extends PhotoQueueFixture {
     }
 
     @Test
+    void suspensionHidesThePendingRequestWithoutConsumingIt() throws Exception {
+        optIn(recipient);
+        mvc.perform(as(sender, post(REQUESTS + "/" + recipient))).andExpect(status().isNoContent());
+        String requestId = pendingRequestId();
+
+        jdbc.update("UPDATE account SET suspended = TRUE WHERE uuid = ?", sender);
+        expectEmptyInbox(recipient);
+        mvc.perform(as(recipient, put(ACCEPT, sender, requestId))).andExpect(status().isNotFound());
+
+        jdbc.update("UPDATE account SET suspended = FALSE WHERE uuid = ?", sender);
+        assertEquals(requestId, pendingRequestId());
+        mvc.perform(as(recipient, put(ACCEPT, sender, requestId))).andExpect(status().isNoContent());
+        expectGrant(recipient, sender, true);
+    }
+
+    @Test
+    void suspensionAfterAuthenticationStopsInboxUseWithoutLosingMailOrPreventingRevocation() throws Exception {
+        optIn(recipient);
+        change(recipient, sender, true);
+        change(sender, recipient, true);
+        var accepted = response(mvc.perform(send(sender, envelope(recipient, MessageType.INITIAL)))
+                .andExpect(status().isCreated()));
+        String mail = "/messages/" + accepted.get("id").asLong();
+
+        // The authenticated fixture still holds the pre-suspension account snapshot.
+        jdbc.update("UPDATE account SET suspended = TRUE WHERE uuid = ?", recipient);
+        for (var request : List.of(get(SETTINGS), get(REQUESTS), put(GRANT, sender),
+                get("/messages"), get(mail + "/sender-identity"), delete(mail))) {
+            mvc.perform(as(recipient, request)).andExpect(status().isForbidden())
+                    .andExpect(content().json("{\"code\":\"ACCOUNT_INACTIVE\"}"));
+        }
+        mvc.perform(as(sender, post(REQUESTS + "/" + recipient))).andExpect(status().isNotFound());
+        mvc.perform(as(sender, put(GRANT, recipient))).andExpect(status().isNotFound());
+        mvc.perform(send(sender, envelope(recipient, MessageType.RATCHET))).andExpect(status().isNotFound());
+        mvc.perform(as(sender, delete(GRANT, recipient))).andExpect(status().isNoContent());
+
+        jdbc.update("UPDATE account SET suspended = FALSE WHERE uuid = ?", recipient);
+        expectPending(recipient, List.of(accepted));
+        expectGrant(recipient, sender, true);
+        expectGrant(sender, recipient, false);
+    }
+
+    @Test
     void replacedRecipientCannotFetchOrAcknowledgeMailForTheNewIdentity() throws Exception {
         // Model a request already authenticated just before completion. The old snapshot must not
         // acquire authority over mail queued for the replacement, even with fresh sender consent.

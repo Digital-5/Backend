@@ -35,9 +35,10 @@ def stage_sources(candidate, stage):
         for file in files:
             rel = file.relative_to(candidate)
             copy(candidate, rel, rel)
-    props = 'src/test/resources/application.properties'
-    for src, dst in [(HARNESS, HARNESS), (props, props), ('scripts/test-delivery-http.mjs', 'scripts/test-protocol-http.mjs')]:
-        copy(candidate, src, dst)
+    for src in (HARNESS, HARNESS.parent / 'service' / 'TestInvites.java',
+                'src/test/resources/application.properties', 'scripts/test-invites.mjs'):
+        copy(candidate, src, src)
+    copy(candidate, 'scripts/test-delivery-http.mjs', 'scripts/test-protocol-http.mjs')
 
 
 def run(args):

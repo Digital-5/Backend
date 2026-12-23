@@ -14,6 +14,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
@@ -146,6 +147,22 @@ class DeliveryGrantServiceTest extends MessagingFixture {
         forbidden(() -> grants.block(recipient, sender.getUuid()));
         grants.request(blocked, moved.getUuid());
         assertTrue(grants.incoming(moved).isEmpty());
+    }
+
+    @Test
+    @Transactional
+    void graceExpiryHidesOnlyIneligibleRequestSenders() throws Exception {
+        String to = recipient.getUuid();
+        grants.request(sender, to);
+        var verified = grants.incoming(recipient);
+        var legacy = newMessagingAccount();
+        jdbc.update("UPDATE account SET status = 0, legacy_pending = TRUE WHERE uuid = ?", legacy.getUuid());
+        jdbc.update("UPDATE admission_state SET grace_until = ? WHERE id = 1", Long.MAX_VALUE);
+        grants.request(legacy, to);
+        assertEquals(2, grants.incoming(recipient).size());
+
+        jdbc.update("UPDATE admission_state SET grace_until = 0 WHERE id = 1");
+        assertEquals(verified, grants.incoming(recipient));
     }
 
     @Test

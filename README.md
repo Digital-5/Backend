@@ -1,16 +1,23 @@
 # Digital5 Backend
 
-Clients use this Spring Boot API to register accounts, exchange prekey bundles
-and relay encrypted messages. Account approval is not implemented.
+Digital5 clients use this Spring Boot API to exchange prekey bundles and relay
+encrypted messages. Signup requires a one-time invitation code, not approval
+from an administrator. The first member has the same rights as every other
+verified member. There is no referral tree.
+
+An invitation grants account access, not permission to send to a protected
+inbox. Each recipient decides whether to protect their inbox and whose
+delivery requests to accept.
 
 ## Test and run locally
 
 With JDK 21, run `sh mvnw verify` (Windows: `.\mvnw.cmd verify`). Spring tests use
-in-memory H2 by default and disposable PostgreSQL 17 in CI. Migration tests use H2.
+in-memory H2 by default and disposable PostgreSQL 17 in CI.
 To include the optional client interoperability test, put Node.js on `PATH` and
 set `SIGNAL_LIB_DIR` to a built client library checkout containing `dist/index.js`.
 See [the staged photo client test](scripts/photo-http.md) for the additional photo codec.
-CI also enables the native restart/locking tests; to run those locally, set `D5_PHOTO_PG_BIN`
+CI also enables native bootstrap, migration and photo restart/locking tests.
+To run those locally, set `D5_PHOTO_PG_BIN`
 to a PostgreSQL bin directory containing `initdb` and `pg_ctl` and run as a non-root user.
 Those tests start their own private clusters, never an existing service.
 
@@ -23,19 +30,71 @@ docker compose up --detach --no-build --wait --wait-timeout 180 app
 curl -fsS http://127.0.0.1:8080/api/v1/actuator/health/readiness
 ```
 
-Readiness returns HTTP 200 when the app is ready and the database is reachable.
+Readiness returns HTTP 200 when the app is ready and the database is reachable,
+even if first signup is still pending.
 Compose supplies `DB_URL` and stores PostgreSQL 17 data in `db_data`. Without
 Compose, also set `DB_URL` to a PostgreSQL JDBC URL and run `sh mvnw spring-boot:run`.
+
+### First signup
+
+On a fresh database an interactive start can offer setup. Detached startup
+leaves registration closed and logs instructions, **not a code**. From a
+private, unrecorded local Java 21 terminal, use the running container:
+
+```sh
+docker compose exec app java -jar app.jar --setup
+```
+
+Outside Compose, run `java -jar target/Backend-0.0.1-SNAPSHOT.jar --setup`
+with the same configuration as the running server. Do not pipe, record or
+redirect the session. Confirm with `PRIVATE` only if the terminal is safe.
+The console shows a **one-time code** on its own line and its UTC expiry.
+Open signup in the app and paste just the code within 15 minutes. No website
+or redirect is needed.
+
+Only a digest and expiry are stored. If the display is lost, wait for expiry
+and rerun `--setup`. An active code cannot be printed again or renewed, and
+restarting never replaces it. Failed registration does not spend the code.
+First successful registration permanently closes setup, even if that account
+is later suspended or removed.
 
 ## Account API
 
 All paths below use the `/api/v1` prefix. Send JSON request bodies and use
 `Accept: text/plain` for unquoted account responses.
 
-- `POST /account/register` (public) takes `username` (4 to 30 alphanumeric characters)
-  and signed key material. It returns the account UUID.
-- `GET /account/status` returns the caller's numeric status (initially `0`, unverified).
+- `POST /account/register` needs no bearer token. Send `username` (4 to 30 ASCII
+  letters or digits), signed key material, `inviteCode` and a random UUID v4
+  `registrationId`. Success returns `200` and the verified account's UUID.
+- `GET /account/status` returns `0` pending, `1` verified, `2` deleted or `3`
+  suspended. `GET /account/access` returns `status`, `canUseApp`, `canClaimInvite`,
+  `canInvite` and `mode` (`GRACE` or `ENFORCED`). Both require a signature and
+  remain available to restricted accounts. Do not cache these decisions.
+- `POST /account/claim-invite` takes `{inviteCode}` from an eligible signed-in
+  pending account. Success (`204`) preserves its UUID and keys. After a lost
+  response check access before retrying. Phone transfers need no new invite.
+- `POST /account/invites` returns `{inviteCode, expiresAt, revocationSecret}` once.
+  Share only `inviteCode`. The recipient pastes it directly into signup or the
+  existing-account claim screen. Each code works once and expires in seven
+  days; `expiresAt` is in epoch milliseconds.
+- `POST /account/invites/revoke` takes `{revocationSecret}`. It cancels an unused
+  invitation and returns `204` even if the invitation no longer exists.
 - `POST /account/add_onetimes` stores legacy one-time keys and returns the record UUID.
+
+Save the registration attempt and keys securely **before** submitting. Retry the
+same request after a timeout to recover the UUID without spending another code.
+Reusing the ID with different account data returns `409 REGISTRATION_CONFLICT`;
+an invalid ID returns `400 REGISTRATION_ID_INVALID`. A missing, expired, revoked,
+invalid or spent code on a new attempt returns `400 INVITE_INVALID`.
+
+Only active verified members can issue or revoke invites. Keep the separate
+cancellation secret private. There is no issuer or recipient on the invitation,
+no list and no redemption report. A sharing channel can still identify people.
+Keep codes, cancellation secrets and request/response bodies out of logs.
+Issuance is limited to 10 per member per hour; registration and claim attempts
+share 60 per minute per connection address (`429 INVITE_RATE_LIMITED`). Clients
+behind one proxy may share a bucket. `403 ACCOUNT_INACTIVE` means refresh
+access, not that a token expired or the account moved.
 
 For authenticated account and relay calls, send
 `Authorization: Bearer <token>`. Sign the ASCII
@@ -52,7 +111,7 @@ For `preKeySignature`, `keyKemSignature` and `oneTimeKemSignature`, sign the
 
 ## Protocol relay
 
-For protocol registration, send `username` alongside the
+For protocol registration, send `username`, `inviteCode` and `registrationId` alongside the
 [`KeyUpload` fields](src/main/java/com/digital5/data/models/ProtocolWire.java)
 to `POST /account/register`: `identityKey`, `signedPreKey`, `kemPreKey` with
 `lastResort: true` and optional one-time prekeys. Use canonical standard Base64
@@ -113,7 +172,7 @@ creation timestamp is too old for first admission, but this does not extend its 
 
 ### Who can send to an inbox
 
-Existing and new accounts start in legacy mode: no grant is inferred from history, and a client without request management can keep fetching keys and exchanging mail. Only the recipient can opt in. Routes use the normal bearer token and canonical lowercase account UUIDs.
+Account access is required regardless of inbox settings. Existing and new inboxes start in legacy mode: no grant is inferred from history, and a client without request management can keep fetching keys and exchanging mail with other legacy inboxes. Only the recipient can opt in. Routes use the normal bearer token and canonical lowercase account UUIDs.
 
 | Route | Success |
 |---|---|
@@ -129,6 +188,8 @@ Existing and new accounts start in legacy mode: no grant is inferred from histor
 | `DELETE /delivery-grants/{senderId}` | 204. Revoke permission; do not remove a block. |
 
 Repeated requests keep their ID while pending. A replacement request has a new ID, even for the same sender. After acceptance, decline, block or a phone move, an old approval returns `409 STALE_DELIVERY_REQUEST`. Refresh the list and require a fresh decision. Never retry an approval as a profile grant.
+
+Requests from senders without app access are hidden and cannot be accepted. Suspension alone does not remove a request or change its ID. A recipient can still decline, block or revoke permission for an inactive sender.
 
 Requests carry no text or attachment. Repeated, blocked, already granted or legacy-target requests return the same empty success within budget. The sender can make 10 valid-target attempts per hour across recipients, including repeats. A protected inbox holds at most 64 pending requests; excess work gets 429, without evicting requests. Declining does not refund a sender's budget. No push event is sent for a contact request.
 
@@ -186,12 +247,64 @@ shutdown. Never connect the old image to the restored database.
   accounts, keys, pending envelopes, bundle counters, consumed key IDs, row IDs
   and sequence positions.
 
-Start the new app on the managed or V1-baselined copy. Verify migration history
-through V13 (V8 grants, V9 text receipts, V11 protected inboxes, V12 request IDs and V13 staged uploads; no V10), row counts,
-readiness and a real client-signed `GET /account/status`
-before routing traffic. V12 gives existing requests distinct IDs and preserves blocks. V13 keeps existing uploads accepted.
-Deploy the enforcing backend to every instance before enabling the new client. Forward both photo headers and never route staged transfers to a binary that ignores them. For rollback, use a schema-compatible app and, if
-needed, restore the verified backup to a separate database. **DO NOT downgrade the relay to a pre-grants binary if any recipient has opted in.** Keep the enforcing binary on every serving instance. If a rollback is necessary, disable only new writers (including prekey bundle issuance, sends and uploads); keep authenticated fetch and ACK available for accepted mail. Do not restore older policy data over current opt-ins or blocks. If importing a separately deployed V8-only server that previously enforced grants for every inbox, migrate with writes stopped and preserve that existing protection for all of its accounts before resuming admission; V8 has no per-account opt-in marker.
+Stop all old writers before cutover. Rehearse on the managed or V1-baselined
+copy. Start the new app there and verify Flyway history through
+[V14](src/main/resources/db/migration/V14__invite_only_access.sql):
+
+- V8 adds delivery grants and V9 adds text retry receipts. **There is no V10.**
+- V11 adds protected inboxes, requests and blocks. V12 assigns existing
+  requests distinct IDs and preserves blocks.
+- V13 adds staged photo uploads. Existing uploads remain accepted.
+- V14 enforces invitation-only admission and adds suspension controls.
+
+If importing a V8-only deployment that enforced grants for every inbox, keep
+writes stopped and mark **all** its existing inboxes protected before resuming
+delivery. V8 has no per-account opt-in marker.
+
+V14 seals setup if **any** accounts exist. Only pending accounts present at
+cutover get seven days of continued app use. They cannot issue invitations
+but can claim a member invitation during or after grace. Restarting does not
+extend the deadline. All new signups require an invitation immediately.
+
+If no account is verified, independently confirm one trusted existing pending
+UUID. With writers stopped, run this once from a private operator `psql`
+session connected to the migrated database:
+
+```sql
+\prompt 'Trusted existing account UUID: ' member_id
+BEGIN;
+UPDATE account SET status = 1, legacy_pending = FALSE
+WHERE uuid = :'member_id' AND status = 0 AND legacy_pending AND NOT suspended
+  AND NOT EXISTS (SELECT 1 FROM account WHERE status = 1);
+```
+
+Run `COMMIT;` only for `UPDATE 1`; otherwise `ROLLBACK;` and investigate.
+Verify that member's signed access before inviting anyone else. Never reset
+the installation row or bulk-approve pending accounts.
+
+For an individual suspension use `\prompt 'Account UUID: ' member_id` in
+`psql`, then `UPDATE account SET suspended = TRUE WHERE uuid = :'member_id' AND status <> 2;`.
+Check that exactly one row changed. Use `FALSE` to lift it. The previous status,
+keys and queued data are preserved. Suspension stops new invitations but cannot
+identify or cancel anonymous codes already shared.
+
+**Before routing traffic**, check row counts, readiness and real client-signed
+`GET /account/status` and `GET /account/access` calls. Deploy the enforcing
+backend to every instance before enabling the new client. Forward both
+`X-Photo-Staged` and `X-Photo-Transfer-Id`. Never route staged transfers to a
+build that ignores either header.
+
+**Rollback:** Stop new writes, including registration, prekey bundle issuance,
+sends and uploads. Keep authenticated fetch and ACK available for accepted
+mail only through a schema-compatible build that enforces account access,
+suspensions and inbox policy on every serving instance. If none is available,
+keep traffic closed. Never run the old open-registration build against the
+migrated database or downgrade to a pre-grants relay after any inbox opts in.
+
+If needed, restore the verified backup to a separate database. Reconcile
+account restrictions, sealed setup, consumed or revoked invitations and
+delivery permissions before reopening. Do not overwrite current inbox opt-ins
+or blocks with older policy data.
 
 ## Production
 
@@ -205,8 +318,10 @@ to deploy:
 2. Run `docker compose build app`, then `docker compose up -d --no-build --wait app`,
    which waits for the readiness healthcheck.
 
-**Before deploying this upgrade with existing data**, [back up and migrate an isolated
-restore](#upgrade-an-existing-database). Do not deploy against an unreconciled schema.
+**Do not cut over** until the compatible client and device/web checks in
+[Frontend #64](https://github.com/Digital-5/Frontend/issues/64) are complete.
+For existing data, [back up and migrate an isolated restore](#upgrade-an-existing-database).
+Do not deploy against an unreconciled schema.
 
 Keep PostgreSQL private. Terminate HTTPS at a reverse proxy on the host, forwarding
 `/api/v1` unchanged to the loopback binding. Keep the readiness endpoint internal.

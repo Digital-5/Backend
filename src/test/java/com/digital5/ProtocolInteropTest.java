@@ -1,12 +1,15 @@
 package com.digital5;
 
+import com.digital5.service.TestInvites;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.flyway.autoconfigure.FlywayConfigurationCustomizer;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
 
 import javax.sql.DataSource;
 
@@ -21,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.*;
         "spring.datasource.url=" + ProtocolInteropTest.H2, "spring.datasource.username=sa", "spring.datasource.password="
 })
 @EnabledIfEnvironmentVariable(named = "SIGNAL_LIB_DIR", matches = ".+")
+@Import(TestInvites.class)
 class ProtocolInteropTest {
     static final String H2 = "jdbc:h2:mem:interop;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1";
 
@@ -41,6 +45,7 @@ class ProtocolInteropTest {
 
     @LocalServerPort
     int port;
+    @Autowired private TestInvites invites;
 
     @Test
     void twoLibraryClientsExchangeEncryptedMessagesOverHttp() throws Exception {
@@ -48,12 +53,16 @@ class ProtocolInteropTest {
     }
 
     private void runNode(Path script, String argument) throws Exception {
+        String invitation = invites.next();
         // Surefire reserves the fork's stdout for its test-report channel.
         Process process = new ProcessBuilder("node", script.toAbsolutePath().toString(), argument)
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .redirectError(ProcessBuilder.Redirect.INHERIT)
                 .start();
         try {
+            try (var input = process.outputWriter()) {
+                input.write(invitation);
+            }
             assertTrue(process.waitFor(90, TimeUnit.SECONDS), "Node interoperability test timed out");
             assertEquals(0, process.exitValue(), "Node interoperability test failed");
         } finally {

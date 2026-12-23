@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -39,6 +40,7 @@ class PhotoAccessBoundaryTest extends PhotoQueueFixture {
     @Autowired WebApplicationContext context;
     @Autowired FilterChainProxy security;
     @Autowired ObjectMapper json;
+    @Autowired PushNotifications pushes;
     @MockitoBean JWTService jwt;
 
     private MockMvc mvc;
@@ -77,6 +79,19 @@ class PhotoAccessBoundaryTest extends PhotoQueueFixture {
         } else {
             expectQueued(id, sender, queued, bytes);
         }
+    }
+
+    @Test
+    void suspensionAfterQueueingSuppressesPushAndPreventsAccessWithAnOlderSnapshot() throws Exception {
+        String token = UUID.randomUUID().toString();
+        jdbc.update("UPDATE protocol_device SET push_token = ? WHERE user_id = ?", token, recipient);
+        assertEquals(token, pushes.activeToken(recipient));
+        jdbc.update("UPDATE account SET suspended = TRUE WHERE uuid = ?", recipient);
+        assertNull(pushes.activeToken(recipient));
+        denied(HttpStatus.FORBIDDEN, () -> queue.download(actor(recipient), id));
+        denied(HttpStatus.FORBIDDEN, () -> queue.acknowledge(actor(recipient), id, receipt));
+        jdbc.update("UPDATE account SET suspended = FALSE WHERE uuid = ?", recipient);
+        expectQueued(id, sender, queued, bytes);
     }
 
     @Test

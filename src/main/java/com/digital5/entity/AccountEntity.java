@@ -22,6 +22,11 @@ public class AccountEntity {
     @Column(name = "created_at", nullable = false)
     long createdAt;
 
+    @Column(nullable = false)
+    private boolean suspended;
+    @Column(nullable = false)
+    private boolean legacyPending;
+
     @Column(nullable = false, columnDefinition = "bigint default 0")
     private long bundleWindow;
     @Column(nullable = false, updatable = false, columnDefinition = "bigint default 0")
