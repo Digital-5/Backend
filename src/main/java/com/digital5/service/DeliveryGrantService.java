@@ -27,6 +27,8 @@ public class DeliveryGrantService {
 
     public record Incoming(String senderId, String username, String requestId) {}
 
+    public record Blocked(String senderId, String username) {}
+
     private record Participant(long generation, short status, boolean suspended, boolean legacyPending) {
         boolean active(AccountAccessPolicy policy) {
             return policy.canUseApp(status, suspended, legacyPending);
@@ -56,6 +58,15 @@ public class DeliveryGrantService {
             }
         }, recipient.getUuid());
         return visible;
+    }
+
+    public List<Blocked> blocked(AccountEntity recipient) throws DigitalException {
+        lockForGrant(recipient, recipient.getUuid());
+        return jdbc.query("""
+                SELECT r.sender_id, a.username
+                FROM delivery_request r JOIN account a ON a.uuid = r.sender_id
+                WHERE r.recipient_id = ? AND r.blocked ORDER BY a.username, r.sender_id
+                """, (rs, n) -> new Blocked(rs.getString(1), rs.getString(2)), recipient.getUuid());
     }
 
     public void request(AccountEntity sender, String recipient) throws DigitalException {
@@ -108,6 +119,12 @@ public class DeliveryGrantService {
         if (jdbc.update("UPDATE delivery_request SET blocked = TRUE WHERE recipient_id = ? AND sender_id = ?", owner, sender) == 0) {
             jdbc.update("INSERT INTO delivery_request (recipient_id, sender_id, blocked) VALUES (?, ?, TRUE)", owner, sender);
         }
+    }
+
+    public void unblock(AccountEntity recipient, String sender) throws DigitalException {
+        lockParticipants(recipient, sender);
+        jdbc.update("DELETE FROM delivery_request WHERE recipient_id = ? AND sender_id = ? AND blocked",
+                recipient.getUuid(), sender);
     }
 
     public boolean protectedInbox(AccountEntity recipient) throws DigitalException {
@@ -188,7 +205,7 @@ public class DeliveryGrantService {
                 Boolean.class, recipient, sender);
     }
 
-    // A recipient can still decline, revoke or block an inactive peer.
+    // A recipient can still decline, revoke, block or unblock an inactive peer.
     private Participant lockParticipants(AccountEntity actor, String peer) throws DigitalException {
         // Lock stable account rows, not a possibly absent grant. Same UUID order as bundle and transfer checks.
         String id = actor.getUuid();

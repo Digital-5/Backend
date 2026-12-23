@@ -142,9 +142,13 @@ class DeliveryGrantServiceTest extends MessagingFixture {
         assertTrue(grants.protectedInbox(moved));
         assertTrue(grants.incoming(moved).isEmpty());
         assertTrue(grants.incoming(sender).isEmpty());
+        assertEquals(List.of(new DeliveryGrantService.Blocked(blocked.getUuid(), blocked.getUsername())),
+                grants.blocked(moved));
         forbidden(() -> grants.protect(recipient));
         forbidden(() -> grants.request(recipient, sender.getUuid()));
         forbidden(() -> grants.block(recipient, sender.getUuid()));
+        forbidden(() -> grants.blocked(recipient));
+        forbidden(() -> grants.unblock(recipient, blocked.getUuid()));
         grants.request(blocked, moved.getUuid());
         assertTrue(grants.incoming(moved).isEmpty());
     }
@@ -241,6 +245,119 @@ class DeliveryGrantServiceTest extends MessagingFixture {
         grants.decline(recipient, before.getFirst().senderId());
         grants.request(sender, recipient.getUuid());
         assertTrue(grants.incoming(recipient).stream().anyMatch(r -> r.senderId().equals(sender.getUuid())));
+    }
+
+    @Test
+    void listBlockedReturnsOnlyBlockedSendersOrderedByUsername() throws Exception {
+        assertTrue(grants.blocked(recipient).isEmpty());
+        String first = UUID.randomUUID().toString(), second = UUID.randomUUID().toString();
+        String lowId = first.compareTo(second) < 0 ? first : second;
+        String highId = first.compareTo(second) < 0 ? second : first;
+        addAccount(lowId, true);
+        addAccount(highId, true);
+        String zulu = "zulu-" + lowId, alpha = "alpha-" + highId;
+        jdbc.update("UPDATE account SET username = ? WHERE uuid = ?", zulu, lowId);
+        jdbc.update("UPDATE account SET username = ? WHERE uuid = ?", alpha, highId);
+
+        AccountEntity granted = newMessagingAccount();
+        grants.grant(recipient, granted.getUuid());
+        grants.request(sender, recipient.getUuid());
+        grants.block(sender, recipient.getUuid()); // Reverse block belongs to sender, not recipient.
+
+        grants.block(recipient, lowId);
+        grants.block(recipient, highId);
+        assertEquals(List.of(
+                new DeliveryGrantService.Blocked(highId, alpha),
+                new DeliveryGrantService.Blocked(lowId, zulu)
+        ), grants.blocked(recipient));
+
+        grants.grant(recipient, highId);
+        assertEquals(List.of(new DeliveryGrantService.Blocked(lowId, zulu)), grants.blocked(recipient));
+    }
+
+    @Test
+    void unblockRemovesBlockWithoutGrantingAndAllowsFreshContactRequests() throws Exception {
+        String from = sender.getUuid(), to = recipient.getUuid();
+        grants.request(sender, to);
+        String original = grants.incoming(recipient).getFirst().requestId();
+        grants.block(recipient, from);
+        assertEquals(List.of(new DeliveryGrantService.Blocked(from, sender.getUsername())), grants.blocked(recipient));
+        assertTrue(grants.incoming(recipient).isEmpty());
+        assertFalse(grants.allowed(recipient, from));
+
+        grants.request(sender, to); // Suppressed while blocked.
+        assertTrue(grants.incoming(recipient).isEmpty());
+
+        grants.unblock(recipient, from);
+        assertTrue(grants.blocked(recipient).isEmpty());
+        assertFalse(grants.allowed(recipient, from));
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM delivery_grant WHERE recipient_id = ? AND sender_id = ?",
+                Integer.class, to, from));
+        forbidden(() -> messages.send(sender, envelope(to, MessageType.RATCHET), null, null));
+
+        // Unblock is idempotent when already unblocked or never blocked.
+        grants.unblock(recipient, from);
+        AccountEntity neverBlocked = newMessagingAccount();
+        grants.unblock(recipient, neverBlocked.getUuid());
+        assertFalse(grants.allowed(recipient, from));
+        assertFalse(grants.allowed(recipient, neverBlocked.getUuid()));
+
+        // Post-unblock contact request is re-admitted with a fresh request ID.
+        grants.request(sender, to);
+        var pending = grants.incoming(recipient);
+        assertEquals(1, pending.size());
+        var fresh = pending.getFirst();
+        assertEquals(from, fresh.senderId());
+        assertNotEquals(original, fresh.requestId());
+        stale(() -> grants.accept(recipient, from, original));
+
+        // Unblock does not disturb a pending non-blocked request or create a grant.
+        grants.unblock(recipient, from);
+        assertEquals(List.of(fresh), grants.incoming(recipient));
+        assertFalse(grants.allowed(recipient, from));
+
+        grants.accept(recipient, from, fresh.requestId());
+        assertTrue(grants.allowed(recipient, from));
+        messages.send(sender, envelope(to, MessageType.RATCHET), null, null);
+    }
+
+    @Test
+    void unblockHandlesInactivePeersAndValidatesParticipants() throws Exception {
+        AccountEntity suspended = newMessagingAccount();
+        grants.block(recipient, suspended.getUuid());
+        jdbc.update("UPDATE account SET suspended = TRUE WHERE uuid = ?", suspended.getUuid());
+        assertEquals(List.of(new DeliveryGrantService.Blocked(suspended.getUuid(), suspended.getUsername())),
+                grants.blocked(recipient));
+        grants.unblock(recipient, suspended.getUuid());
+        grants.unblock(recipient, suspended.getUuid());
+        assertTrue(grants.blocked(recipient).isEmpty());
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM delivery_grant WHERE recipient_id = ? AND sender_id = ?",
+                Integer.class, recipient.getUuid(), suspended.getUuid()));
+
+        AccountEntity legacy = newMessagingAccount();
+        grants.block(recipient, legacy.getUuid());
+        jdbc.update("UPDATE account SET status = 0, legacy_pending = TRUE WHERE uuid = ?", legacy.getUuid());
+        assertEquals(List.of(new DeliveryGrantService.Blocked(legacy.getUuid(), legacy.getUsername())),
+                grants.blocked(recipient));
+        grants.unblock(recipient, legacy.getUuid());
+        assertTrue(grants.blocked(recipient).isEmpty());
+
+        // Sender cannot clear a block placed by the recipient.
+        grants.block(recipient, sender.getUuid());
+        grants.unblock(sender, recipient.getUuid());
+        assertEquals(List.of(new DeliveryGrantService.Blocked(sender.getUuid(), sender.getUsername())),
+                grants.blocked(recipient));
+
+        assertEquals(HttpStatus.BAD_REQUEST, assertThrows(DigitalException.class,
+                () -> grants.unblock(recipient, "1-2-3-4-5")).getStatusCode());
+        assertEquals(HttpStatus.NOT_FOUND, assertThrows(DigitalException.class,
+                () -> grants.unblock(recipient, UUID.randomUUID().toString())).getStatusCode());
+        AccountEntity noDevice = newMessagingAccount();
+        jdbc.update("DELETE FROM protocol_device WHERE user_id = ?", noDevice.getUuid());
+        assertEquals(HttpStatus.NOT_FOUND, assertThrows(DigitalException.class,
+                () -> grants.unblock(recipient, noDevice.getUuid())).getStatusCode());
     }
 
     private static void forbidden(Executable call) {

@@ -28,6 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest(properties = {
@@ -39,6 +40,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class DeliveryGrantHttpTest extends PhotoQueueFixture {
     private static final String SETTINGS = "/delivery-grants/settings";
     private static final String REQUESTS = "/delivery-requests";
+    private static final String BLOCKED = REQUESTS + "/blocked";
+    private static final String BLOCK = REQUESTS + "/{senderId}/block";
     private static final String ACCEPT = REQUESTS + "/{senderId}/accept/{requestId}";
     private static final String GRANT = "/delivery-grants/{senderId}";
     @Autowired WebApplicationContext context;
@@ -76,8 +79,9 @@ class DeliveryGrantHttpTest extends PhotoQueueFixture {
     void grantRoutesRequireAnAuthenticatedStoredAccount() throws Exception {
         String unknown = UUID.randomUUID().toString();
         for (var request : List.of(get(GRANT, sender), put(GRANT, sender), delete(GRANT, sender),
-                get(SETTINGS), put(SETTINGS), get(REQUESTS), post(REQUESTS + "/" + recipient),
-                put(ACCEPT, sender, unknown), delete(REQUESTS + "/" + sender), put(REQUESTS + "/" + sender + "/block"))) {
+                get(SETTINGS), put(SETTINGS), get(REQUESTS), get(BLOCKED), post(REQUESTS + "/" + recipient),
+                put(ACCEPT, sender, unknown), delete(REQUESTS + "/" + sender),
+                put(BLOCK, sender), delete(BLOCK, sender))) {
             mvc.perform(request).andExpect(status().isForbidden());
             mvc.perform(as(unknown, request)).andExpect(status().isUnauthorized());
         }
@@ -258,8 +262,8 @@ class DeliveryGrantHttpTest extends PhotoQueueFixture {
 
         // The authenticated fixture still holds the pre-suspension account snapshot.
         jdbc.update("UPDATE account SET suspended = TRUE WHERE uuid = ?", recipient);
-        for (var request : List.of(get(SETTINGS), get(REQUESTS), put(GRANT, sender),
-                get("/messages"), get(mail + "/sender-identity"), delete(mail))) {
+        for (var request : List.of(get(SETTINGS), get(REQUESTS), get(BLOCKED), put(GRANT, sender),
+                delete(BLOCK, sender), get("/messages"), get(mail + "/sender-identity"), delete(mail))) {
             mvc.perform(as(recipient, request)).andExpect(status().isForbidden())
                     .andExpect(content().json("{\"code\":\"ACCOUNT_INACTIVE\"}"));
         }
@@ -267,11 +271,108 @@ class DeliveryGrantHttpTest extends PhotoQueueFixture {
         mvc.perform(as(sender, put(GRANT, recipient))).andExpect(status().isNotFound());
         mvc.perform(send(sender, envelope(recipient, MessageType.RATCHET))).andExpect(status().isNotFound());
         mvc.perform(as(sender, delete(GRANT, recipient))).andExpect(status().isNoContent());
+        mvc.perform(as(sender, delete(BLOCK, recipient))).andExpect(status().isNoContent());
 
         jdbc.update("UPDATE account SET suspended = FALSE WHERE uuid = ?", recipient);
         expectPending(recipient, List.of(accepted));
         expectGrant(recipient, sender, true);
         expectGrant(sender, recipient, false);
+    }
+
+    @Test
+    void blockedContactsListingAndUnblockPreserveProtectedInboxAndReadmitRequests() throws Exception {
+        optIn(recipient);
+        String to = REQUESTS + "/" + recipient;
+        mvc.perform(as(recipient, get(BLOCKED)))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json("[]", JsonCompareMode.STRICT));
+
+        // Ensure ordering is by username even when the alphabetically earlier username has a larger UUID.
+        String first = UUID.randomUUID().toString(), second = UUID.randomUUID().toString();
+        String lowId = first.compareTo(second) < 0 ? first : second;
+        String highId = first.compareTo(second) < 0 ? second : first;
+        addAccount(lowId, true);
+        addAccount(highId, true);
+        String zulu = "zulu-" + lowId, alpha = "alpha-" + highId;
+        jdbc.update("UPDATE account SET username = ? WHERE uuid = ?", zulu, lowId);
+        jdbc.update("UPDATE account SET username = ? WHERE uuid = ?", alpha, highId);
+
+        mvc.perform(as(recipient, put(BLOCK, lowId))).andExpect(status().isNoContent());
+        mvc.perform(as(recipient, put(BLOCK, highId))).andExpect(status().isNoContent());
+        var ordered = response(mvc.perform(as(recipient, get(BLOCKED)))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")));
+        assertEquals(json.valueToTree(List.of(
+                Map.of("senderId", highId, "username", alpha),
+                Map.of("senderId", lowId, "username", zulu)
+        )), ordered);
+
+        mvc.perform(as(recipient, delete(BLOCK, highId))).andExpect(status().isNoContent());
+        mvc.perform(as(recipient, delete(BLOCK, lowId))).andExpect(status().isNoContent());
+        mvc.perform(as(recipient, get(BLOCKED)))
+                .andExpect(status().isOk())
+                .andExpect(content().json("[]", JsonCompareMode.STRICT));
+
+        // Block sender, verify listing, suppression, and one-way unblock ownership.
+        mvc.perform(as(recipient, put(BLOCK, sender))).andExpect(status().isNoContent());
+        mvc.perform(as(recipient, get(BLOCKED)))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json(
+                        json.writeValueAsString(List.of(Map.of("senderId", sender, "username", sender))),
+                        JsonCompareMode.STRICT));
+        mvc.perform(as(sender, delete(BLOCK, recipient))).andExpect(status().isNoContent());
+        mvc.perform(as(sender, post(to))).andExpect(status().isNoContent());
+        expectEmptyInbox(recipient);
+        mvc.perform(send(sender, envelope(recipient, MessageType.RATCHET))).andExpect(status().isForbidden());
+
+        // Unblock removes the block idempotently without creating a delivery_grant row.
+        mvc.perform(as(recipient, delete(BLOCK, sender))).andExpect(status().isNoContent());
+        mvc.perform(as(recipient, delete(BLOCK, sender))).andExpect(status().isNoContent());
+        mvc.perform(as(recipient, get(BLOCKED)))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json("[]", JsonCompareMode.STRICT));
+        expectGrant(recipient, sender, false);
+        mvc.perform(send(sender, envelope(recipient, MessageType.RATCHET))).andExpect(status().isForbidden());
+
+        // Post-unblock contact request is admitted and can be accepted; unblock does not delete a pending request.
+        mvc.perform(as(sender, post(to))).andExpect(status().isNoContent());
+        String requestId = pendingRequestId();
+        mvc.perform(as(recipient, delete(BLOCK, sender))).andExpect(status().isNoContent());
+        assertEquals(requestId, pendingRequestId());
+        expectGrant(recipient, sender, false);
+        mvc.perform(as(recipient, put(ACCEPT, sender, requestId))).andExpect(status().isNoContent());
+        expectGrant(recipient, sender, true);
+        mvc.perform(send(sender, envelope(recipient, MessageType.RATCHET))).andExpect(status().isCreated());
+
+        // Inactive peer stays listed in blocked contacts and can still be unblocked.
+        mvc.perform(as(recipient, put(BLOCK, sender))).andExpect(status().isNoContent());
+        jdbc.update("UPDATE account SET suspended = TRUE WHERE uuid = ?", sender);
+        mvc.perform(as(recipient, get(BLOCKED)))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json(
+                        json.writeValueAsString(List.of(Map.of("senderId", sender, "username", sender))),
+                        JsonCompareMode.STRICT));
+        mvc.perform(as(recipient, delete(BLOCK, sender))).andExpect(status().isNoContent());
+        mvc.perform(as(recipient, get(BLOCKED)))
+                .andExpect(status().isOk())
+                .andExpect(content().json("[]", JsonCompareMode.STRICT));
+
+        // Validation on senderId path variable.
+        mvc.perform(as(recipient, delete(BLOCK, "1-2-3-4-5"))).andExpect(status().isBadRequest());
+        mvc.perform(as(recipient, delete(BLOCK, UUID.randomUUID().toString()))).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void legacyInboxUnblockRestoresAdmissionWithoutCreatingGrant() throws Exception {
+        mvc.perform(as(recipient, put(BLOCK, sender))).andExpect(status().isNoContent());
+        mvc.perform(send(sender, envelope(recipient, MessageType.RATCHET))).andExpect(status().isForbidden());
+        mvc.perform(as(recipient, delete(BLOCK, sender))).andExpect(status().isNoContent());
+        expectGrant(recipient, sender, false);
+        mvc.perform(send(sender, envelope(recipient, MessageType.RATCHET))).andExpect(status().isCreated());
     }
 
     @Test
