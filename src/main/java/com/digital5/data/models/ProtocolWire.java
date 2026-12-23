@@ -8,6 +8,8 @@ import java.util.List;
 public final class ProtocolWire {
     public static final long MAX_KEY_ID = 0xffff_ffffL;
     public static final int MAX_CONTENT = 256 * 1024;
+    public static final int MAX_HISTORY_BYTES = 8 * 1024 * 1024 + 72;
+    public static final int MAX_HISTORY_BASE64 = ((MAX_HISTORY_BYTES + 2) / 3) * 4;
     public static final int DEVICE_ID = 1;
 
     private ProtocolWire() {}
@@ -59,6 +61,32 @@ public final class ProtocolWire {
     public record TransferApproval(@NotBlank @Size(max = 36) String transferId,
                                    @NotBlank @Size(max = 44) String newIdentityKey,
                                    @NotBlank @Size(max = 88) String signature) {}
+
+    public record HistoryApproval(@NotBlank @Size(max = 36) String transferId,
+                                  @NotBlank @Size(max = 44) String newIdentityKey,
+                                  @NotBlank @Size(max = 88) String signature,
+                                  @NotNull @Size(max = MAX_HISTORY_BASE64) String ciphertext,
+                                  @NotNull @Pattern(regexp = "[0-9a-f]{64}") String receiptHash) {
+        @Override public String toString() { return "HistoryApproval[redacted]"; }
+    }
+
+    public record HistoryRequest(@NotBlank @Size(max = 44) String identityKey) {
+        @Override public String toString() { return "HistoryRequest[redacted]"; }
+    }
+
+    public record TransferHistory(String userId, String username, String transferId, byte[] ciphertext) {}
+
+    public record HistoryCompletion(@NotNull @Valid KeyUpload upload,
+                                    @NotNull @Pattern(regexp = "[0-9a-f]{64}") String receipt,
+                                    @NotBlank @Size(max = 36) String transferId) {
+        @Override public String toString() { return "HistoryCompletion[redacted]"; }
+    }
+
+    public record ReceiptRequest(@NotBlank @Size(max = 36) String transferId) {}
+
+    public record TransferReceipt(String receipt) {
+        @Override public String toString() { return "TransferReceipt[redacted]"; }
+    }
 
     public record AccountName(String userId, String username) {}
 
