@@ -26,6 +26,12 @@ public class DeliveryRequestController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(grants.incoming(recipient));
     }
 
+    @GetMapping("/blocked")
+    public ResponseEntity<List<DeliveryGrantService.Blocked>> blocked(@AuthenticationPrincipal AccountEntity recipient)
+            throws DigitalException {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(grants.blocked(recipient));
+    }
+
     @PostMapping("/{recipientId}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void request(@AuthenticationPrincipal AccountEntity sender, @PathVariable String recipientId,
@@ -54,5 +60,11 @@ public class DeliveryRequestController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void block(@AuthenticationPrincipal AccountEntity recipient, @PathVariable String senderId) throws DigitalException {
         grants.block(recipient, senderId);
+    }
+
+    @DeleteMapping("/{senderId}/block")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void unblock(@AuthenticationPrincipal AccountEntity recipient, @PathVariable String senderId) throws DigitalException {
+        grants.unblock(recipient, senderId);
     }
 }

@@ -180,16 +180,18 @@ Account access is required regardless of inbox settings. Existing and new inboxe
 | `PUT /delivery-grants/settings` with JSON `{"protectedInbox":true}` | 200 `{"protectedInbox":true}`. Idempotent, no downgrade; `false` is rejected. |
 | `POST /delivery-requests/{recipientId}` | Empty body, no query parameters. 204 is not evidence of consent. No message or prekey is sent. |
 | `GET /delivery-requests` | 200 array of incoming `{"senderId":"uuid","username":"name","requestId":"uuid"}` records. |
+| `GET /delivery-requests/blocked` | 200 array of blocked `{"senderId":"uuid","username":"name"}` records. |
 | `PUT /delivery-requests/{senderId}/accept/{requestId}` | 204. Accept only the listed pending request. |
 | `PUT /delivery-grants/{senderId}` | 204. Explicit profile grant, removing any pending request or block. One way only. |
 | `GET /delivery-grants/{senderId}` | 200 `{"allowed":true}` or `false` in the same object: explicit inbound permission. |
 | `DELETE /delivery-requests/{senderId}` | 204. Decline without blocking or granting. |
 | `PUT /delivery-requests/{senderId}/block` | 204. Remove any grant, suppress future requests and stop new admissions, including in legacy mode. |
+| `DELETE /delivery-requests/{senderId}/block` | 204. Remove a block without granting permission; future contact requests are admitted again. |
 | `DELETE /delivery-grants/{senderId}` | 204. Revoke permission; do not remove a block. |
 
 Repeated requests keep their ID while pending. A replacement request has a new ID, even for the same sender. After acceptance, decline, block or a phone move, an old approval returns `409 STALE_DELIVERY_REQUEST`. Refresh the list and require a fresh decision. Never retry an approval as a profile grant.
 
-Requests from senders without app access are hidden and cannot be accepted. Suspension alone does not remove a request or change its ID. A recipient can still decline, block or revoke permission for an inactive sender.
+Requests from senders without app access are hidden and cannot be accepted. Suspension alone does not remove a request or change its ID. A recipient can still decline, block, unblock or revoke permission for an inactive sender.
 
 Requests carry no text or attachment. Repeated, blocked, already granted or legacy-target requests return the same empty success within budget. The sender can make 10 valid-target attempts per hour across recipients, including repeats. A protected inbox holds at most 64 pending requests; excess work gets 429, without evicting requests. Declining does not refund a sender's budget. No push event is sent for a contact request.
 
